@@ -475,7 +475,7 @@ it("saves both system and profile emails when their usage probes fail", async ()
   expect(stored).toMatchObject({ systemEmail, accounts: [{ id: account.id, email: profileEmail }] });
 });
 
-it("guards quota and plan probes, and lets a system probe refresh an unchanged refresh token", async () => {
+it("allows a system token refresh during either quota probe and restores a different token written during a profile plan probe", async () => {
   const account = await service.create("Work");
   const refreshed = JSON.stringify({ refresh_token: "system", access_token: "updated" });
   agy.probeAccount.mockImplementationOnce(async () => {
@@ -485,25 +485,36 @@ it("guards quota and plan probes, and lets a system probe refresh an unchanged r
   await service.refreshOne(systemId);
   expect(credentials.get(item(system))?.value).toBe(refreshed);
   write(paths.profileKeychainPath(account.id), profilePayload);
+  const refreshedDuringProfileProbe = JSON.stringify({ refresh_token: "system", access_token: "updated again" });
+  agy.probeAccount.mockImplementationOnce(async () => {
+    write(system, refreshedDuringProfileProbe);
+    return { kind: "signed-in", quota: [] };
+  });
+  await service.refreshOne(account.id);
+  expect(credentials.get(item(system))?.value).toBe(refreshedDuringProfileProbe);
+  expect(service.store.get(account.id)?.unsafeDetail).toBeNull();
+  expect(service.knownStatus(account.id)).toBe("signed-in");
+
   agy.readPlan.mockImplementationOnce(async () => {
     write(system, profilePayload);
     throw new Error("plan failed");
   });
-  await service.refreshOne(account.id);
-  expect(credentials.get(item(system))?.value).toBe(refreshed);
+  await service.refreshOne(account.id, { forcePlan: true });
+  expect(credentials.get(item(system))?.value).toBe(refreshedDuringProfileProbe);
   expect(service.store.get(account.id)?.unsafeDetail).toContain("system keychain changed");
   expect(service.knownStatus(account.id)).toBe("error");
 });
 
-it("detects runtime writes and disables affected profiles, while allowing an active system refresh", async () => {
+it("accepts an external system refresh and restores a runtime write with no active system agent", async () => {
   const first = await service.create("First");
   const second = await service.create("Second");
   const refreshed = JSON.stringify({ refresh_token: "system", access_token: "updated" });
   write(system, refreshed);
-  await service.verifyRuntimeIsolation([first.id, second.id], { hasActiveSystemAgent: true });
+  await service.verifyRuntimeIsolation([first.id, second.id], { hasActiveSystemAgent: false });
   expect(service.store.get(first.id)?.unsafeDetail).toBeNull();
+  expect(service.store.get(second.id)?.unsafeDetail).toBeNull();
   write(system, profilePayload);
-  await expect(service.verifyRuntimeIsolation([first.id, second.id], { hasActiveSystemAgent: true }))
+  await expect(service.verifyRuntimeIsolation([first.id, second.id], { hasActiveSystemAgent: false }))
     .rejects.toThrow("system keychain was restored");
   expect(credentials.get(item(system))?.value).toBe(refreshed);
   expect(service.store.get(first.id)?.unsafeDetail).toContain("system keychain changed");

@@ -275,7 +275,7 @@ export class AccountService {
 
   private async assertSystemKeychain(
     accountIds: readonly string[],
-    options: { before?: SystemKeychainSnapshot | null; allowSystemTokenRefresh?: boolean },
+    options: { before?: SystemKeychainSnapshot | null } = {},
   ): Promise<void> {
     const check = await this.keychainGuard.checkAndRecover(options).catch(async (error: unknown) => {
       await this.markUnsafe(accountIds, "Could not verify the system keychain after running this account.");
@@ -291,7 +291,7 @@ export class AccountService {
   private protectSystemKeychain<T>(
     accountIds: readonly string[],
     task: (before: SystemKeychainSnapshot | null) => Promise<T>,
-    options?: { before?: SystemKeychainSnapshot; allowSystemTokenRefresh?: boolean },
+    options?: { before?: SystemKeychainSnapshot },
   ): Promise<T> {
     if (!isMacKeychainSupported()) return task(null);
     return this.serializeKeychainOperation(async () => {
@@ -299,20 +299,18 @@ export class AccountService {
       try {
         return await task(before);
       } finally {
-        await this.assertSystemKeychain(accountIds, { before, allowSystemTokenRefresh: options?.allowSystemTokenRefresh });
+        await this.assertSystemKeychain(accountIds, { before });
       }
     });
   }
 
   async verifyRuntimeIsolation(
     accountIds: readonly string[],
-    { hasActiveSystemAgent }: { hasActiveSystemAgent: boolean },
+    _options: { hasActiveSystemAgent: boolean },
   ): Promise<void> {
     this.pruneSignInBackups();
     if (!isMacKeychainSupported() || !accountIds.length) return;
-    await this.serializeKeychainOperation(() => this.assertSystemKeychain(accountIds, {
-      allowSystemTokenRefresh: hasActiveSystemAgent,
-    }));
+    await this.serializeKeychainOperation(() => this.assertSystemKeychain(accountIds));
   }
 
   private async prepareProfile(
@@ -441,7 +439,7 @@ export class AccountService {
           }
         }
         return { result, email, knownEmail, plan, planCheckedAt };
-      }, { allowSystemTokenRefresh: system });
+      });
       if (!observed || !this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
       const { result, email, knownEmail, plan, planCheckedAt } = observed;
       const previousStatus = this.knownStatus(accountId);

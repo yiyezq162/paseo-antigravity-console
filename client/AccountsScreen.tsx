@@ -1,7 +1,7 @@
 import { useRpc, useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, SettingsCard, SettingsRow, SettingsSelect, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Platform, Text, View } from "react-native";
 import {
   clearCooldownRpc,
   createAccountRpc,
@@ -211,14 +211,6 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding, alignItems: "center" }}>
-        {openMenuId && !useModalMenu ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("dialog.close")}
-            onPress={() => setOpenMenuId(null)}
-            style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 15 }}
-          />
-        ) : null}
         <View style={{ width: contentWidth || "100%", maxWidth: 980, gap: compact ? space.xxl : space.xxxl }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? space.md : space.lg }}>
             <Avatar colors={colors} label="A" logo={antigravityLogoSvg("header")} size={compact ? 38 : 48} />
@@ -289,7 +281,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
           ) : null}
 
           {data ? (
-            <View style={{ gap: space.md, zIndex: openMenuId ? 20 : 0 }}>
+            <View style={{ gap: space.md, zIndex: openMenuId && !useModalMenu ? 20 : 0 }}>
               <SectionTitle colors={colors} title={t("accountsHeading")} count={data.accounts.length} />
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap }}>
                 {data.accounts.map((account, index) => {
@@ -300,7 +292,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                       style={{
                         width: cardWidth || "100%",
                         alignSelf: "stretch",
-                        zIndex: isOpen ? 100 : data.accounts.length - index,
+                        zIndex: isOpen && !useModalMenu ? data.accounts.length + 10 : data.accounts.length - index,
                       }}
                     >
                       <AccountCard
@@ -314,6 +306,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                         canMoveDown={index < data.accounts.length - 1}
                         menuOpen={isOpen}
                         onToggleMenu={() => setOpenMenuId((current) => (current === account.id ? null : account.id))}
+                        onCloseMenu={() => setOpenMenuId((current) => (current === account.id ? null : current))}
                         onAction={(action) => onAction(account, action)}
                       />
                     </View>

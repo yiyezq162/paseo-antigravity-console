@@ -372,6 +372,7 @@
     "calls_other": "{{count}} 次调用",
     "output": "输出 {{value}}",
     "open": "查看",
+    "openPanel": "打开完整面板",
     "task": "任务",
     "report": "报告",
     "artifacts": "产物文件",

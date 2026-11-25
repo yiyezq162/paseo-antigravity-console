@@ -1,12 +1,13 @@
 import type {
   PluginButton,
+  PluginButtonContentProps,
   PluginButtonMenuEntry,
   PluginButtonRegistration,
   PluginClientContext,
   PluginText,
 } from "@getpaseo/plugin/client";
 import { useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
-import { useEffect } from "react";
+import { useEffect, type ComponentType } from "react";
 import {
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
@@ -51,8 +52,6 @@ export interface ObservedAgent {
   title: string | null;
 }
 
-type OpenSubagents = (agentId: string, workspaceId: string | null | undefined, subagentId?: string) => void;
-
 /** An empty icon that keeps menu labels aligned with the checked one. */
 const BLANK_ICON = {
   svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M0 0h24v24H0z" fill="none"/></svg>',
@@ -74,7 +73,10 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
   return result;
 }
 
-export function observeAgents(client: PluginClientContext, openSubagents: OpenSubagents) {
+export function observeAgents(
+  client: PluginClientContext,
+  SubagentsPopover: ComponentType<PluginButtonContentProps>,
+) {
   const lifetime = new AbortController();
   const agents = new Map<string, ObservedAgent>();
   const accountPills = new Map<string, PluginButtonRegistration<PluginText>>();
@@ -268,7 +270,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
           icon: "Bot",
           title: messages.message("subagents.pill"),
           label,
-          behavior: { kind: "action", onPress: () => openSubagents(agent.id, workspace) },
+          behavior: { kind: "popover", Content: SubagentsPopover },
         },
       }),
     );

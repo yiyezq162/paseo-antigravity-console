@@ -1,5 +1,6 @@
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { useEffect, useRef, type RefObject } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import type { AccountSummary, QuotaBucket, QuotaGroup } from "../shared/contracts";
 import { percent, relative, upper } from "./format";
@@ -8,6 +9,7 @@ import { antigravityLogoSvg } from "./logo";
 import { messages } from "./messages";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
 import { Avatar, Badge, Bar, Button, Callout, Card, Divider, hueFor, IconButton, Muted } from "./ui";
+import { subscribeWebMenuDismiss } from "./web";
 
 export type CardAction =
   | "refresh"
@@ -134,6 +136,7 @@ function Menu({
   colors,
   title,
   useModal,
+  menuRef,
   items,
   onClose,
   onSelect,
@@ -141,6 +144,7 @@ function Menu({
   colors: Colors;
   title: string;
   useModal: boolean;
+  menuRef?: RefObject<View | null>;
   items: Array<{ id: CardAction; label: string; icon: string; danger?: boolean }>;
   onClose(): void;
   onSelect(action: CardAction): void;
@@ -177,32 +181,34 @@ function Menu({
     );
   }
   return (
-    <Card
-      colors={colors}
-      elevated
-      style={{ position: "absolute", top: 44, right: space.md, minWidth: 220, padding: space.xs, zIndex: 20, backgroundColor: colors.surface0 }}
+    <View
+      ref={menuRef}
+      collapsable={false}
+      style={{ position: "absolute", top: 44, right: space.md, minWidth: 220, zIndex: 20 }}
     >
-      {items.map((item) => (
-        <Pressable
-          key={item.id}
-          accessibilityRole="menuitem"
-          onPress={() => onSelect(item.id)}
-          style={(state) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: space.sm + 2,
-            paddingHorizontal: space.md,
-            height: 34,
-            borderRadius: radius.sm,
-            backgroundColor:
-              state.pressed || (state as { hovered?: boolean }).hovered ? tint(colors.foreground, 0.07) : "transparent",
-          })}
-        >
-          <Icon name={item.icon} size={15} color={item.danger ? colors.statusDanger : colors.foregroundMuted} />
-          <Text style={{ ...font.small, color: item.danger ? colors.statusDanger : colors.foreground }}>{item.label}</Text>
-        </Pressable>
-      ))}
-    </Card>
+      <Card colors={colors} elevated style={{ padding: space.xs, backgroundColor: colors.surface0 }}>
+        {items.map((item) => (
+          <Pressable
+            key={item.id}
+            accessibilityRole="menuitem"
+            onPress={() => onSelect(item.id)}
+            style={(state) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: space.sm + 2,
+              paddingHorizontal: space.md,
+              height: 34,
+              borderRadius: radius.sm,
+              backgroundColor:
+                state.pressed || (state as { hovered?: boolean }).hovered ? tint(colors.foreground, 0.07) : "transparent",
+            })}
+          >
+            <Icon name={item.icon} size={15} color={item.danger ? colors.statusDanger : colors.foregroundMuted} />
+            <Text style={{ ...font.small, color: item.danger ? colors.statusDanger : colors.foreground }}>{item.label}</Text>
+          </Pressable>
+        ))}
+      </Card>
+    </View>
   );
 }
 
@@ -217,6 +223,7 @@ export function AccountCard({
   canMoveDown,
   menuOpen,
   onToggleMenu,
+  onCloseMenu,
   onAction,
 }: {
   account: AccountSummary;
@@ -229,9 +236,15 @@ export function AccountCard({
   canMoveDown: boolean;
   menuOpen: boolean;
   onToggleMenu(): void;
+  onCloseMenu?: () => void;
   onAction(action: CardAction): void;
 }) {
   const { t, locale } = useTranslation(messages);
+  const triggerRef = useRef<View>(null);
+  const menuRef = useRef<View>(null);
+  const closeMenu = onCloseMenu ?? onToggleMenu;
+  const closeMenuRef = useRef(closeMenu);
+  closeMenuRef.current = closeMenu;
   const isProfile = account.kind === "profile";
   const signedIn = account.status === "signed-in";
   const tone = statusTone(account);
@@ -268,6 +281,15 @@ export function AccountCard({
   }
 
   const useModalMenu = compact || Platform.OS !== "web";
+
+  useEffect(() => {
+    if (!menuOpen || useModalMenu) return;
+    return subscribeWebMenuDismiss({
+      getContainedNodes: () => [menuRef.current, triggerRef.current],
+      onDismiss: () => closeMenuRef.current(),
+    });
+  }, [menuOpen, useModalMenu]);
+
   return (
     <Card colors={colors} style={{ flexGrow: 1, zIndex: menuOpen && !useModalMenu ? 30 : 0, overflow: "visible" }}>
       <View style={{ flexGrow: 1, padding: space.lg, gap: space.md }}>
@@ -291,7 +313,9 @@ export function AccountCard({
               {(isProfile && account.status === "signed-out" ? null : account.email) ?? t(`kind.${account.kind}`)}
             </Text>
           </View>
-          <IconButton colors={colors} icon="Ellipsis" label={t("action.more")} active={menuOpen} onPress={onToggleMenu} />
+          <View ref={triggerRef} collapsable={false}>
+            <IconButton colors={colors} icon="Ellipsis" label={t("action.more")} active={menuOpen} onPress={onToggleMenu} />
+          </View>
         </View>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs + 2 }}>
@@ -408,8 +432,9 @@ export function AccountCard({
           colors={colors}
           title={name}
           useModal={useModalMenu}
+          menuRef={menuRef}
           items={menuItems}
-          onClose={onToggleMenu}
+          onClose={closeMenu}
           onSelect={onAction}
         />
       ) : null}

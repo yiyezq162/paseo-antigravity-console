@@ -3,13 +3,14 @@ import {
   useRpc,
   useTranslation,
   type PluginAgentPanelProps,
+  type PluginButtonContentProps,
   type PluginClientContext,
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
+import { ActivityIndicator, Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import {
   isAntigravityProvider,
   listSubagentsRpc,
@@ -87,6 +88,64 @@ function toolIcon(name: string): string {
 
 function since(start: string | null, end: string | null, locale: string): string | null {
   return duration(start, end, locale);
+}
+
+/** Display title for a subagent row: role → type → short id. */
+export function subagentDisplayName(subagent: Pick<SubagentSummary, "role" | "type" | "id">): string {
+  const role = subagent.role?.trim();
+  if (role) return role;
+  const type = subagent.type?.trim();
+  if (type) return type;
+  return subagent.id.slice(0, 8);
+}
+
+/** Subtle nesting indent for popover rows, capped so narrow viewports never get squeezed. */
+export function subagentIndent(depth: number, compact = false): number {
+  if (!Number.isFinite(depth) || depth <= 1) return 0;
+  const maxLevels = compact ? 2 : 3;
+  const step = compact ? 10 : 12;
+  return Math.min(Math.floor(depth - 1), maxLevels) * step;
+}
+
+/** Elapsed duration for a subagent: live against `now` while running, otherwise against reportedAt/updatedAt. */
+export function subagentElapsed(
+  summary: Pick<SubagentSummary, "state" | "startedAt" | "reportedAt" | "updatedAt">,
+  locale: string,
+  now = Date.now(),
+): string | null {
+  if (!summary.startedAt) return null;
+  if (summary.state === "running") {
+    if (!Number.isFinite(now)) return null;
+    return duration(summary.startedAt, new Date(now).toISOString(), locale);
+  }
+  const reportedMs = summary.reportedAt ? Date.parse(summary.reportedAt) : NaN;
+  const updatedMs = summary.updatedAt ? Date.parse(summary.updatedAt) : NaN;
+  const end =
+    Number.isFinite(reportedMs) && Number.isFinite(updatedMs)
+      ? reportedMs >= updatedMs
+        ? summary.reportedAt
+        : summary.updatedAt
+      : Number.isFinite(reportedMs)
+        ? summary.reportedAt
+        : Number.isFinite(updatedMs)
+          ? summary.updatedAt
+          : null;
+  return duration(summary.startedAt, end, locale);
+}
+
+/** Compact "3 steps · 12s" metadata for a popover row; gracefully omits missing parts without an orphan separator. */
+export function formatSubagentPopoverMeta(
+  summary: Pick<SubagentSummary, "steps" | "state" | "startedAt" | "reportedAt" | "updatedAt">,
+  options: { formatSteps: (count: number) => string; locale: string; now?: number },
+): string {
+  const parts: string[] = [];
+  if (Number.isFinite(summary.steps) && summary.steps > 0) {
+    const stepText = options.formatSteps(summary.steps).trim();
+    if (stepText) parts.push(stepText);
+  }
+  const elapsed = subagentElapsed(summary, options.locale, options.now);
+  if (elapsed) parts.push(elapsed);
+  return parts.join(" · ");
 }
 
 function clock(at: string | null, locale: string): string {
@@ -225,6 +284,7 @@ export function createSubagentViews(client: PluginClientContext) {
   function open(agentId: string, workspaceId: string | null | undefined, subagentId?: string) {
     if (!workspaceId) return;
     if (subagentId) requested.set(agentId, subagentId);
+    else requested.delete(agentId);
     client.openPanel(SUBAGENT_PANEL_ID, { workspaceId, agentId });
   }
 
@@ -592,7 +652,173 @@ export function createSubagentViews(client: PluginClientContext) {
     );
   }
 
-  return { SubagentCardRow, SubagentCheckRow, SubagentsPanel, open };
+  // ---- Popover --------------------------------------------------------------------------------
+
+  function SubagentsPopover(props: PluginButtonContentProps) {
+    const { theme, layout, close } = props;
+    const { colors } = theme;
+    const { t, locale } = useTranslation(messages);
+    const agentId = props.context === "agent" ? props.agentId : null;
+    const workspaceId = props.workspaceId;
+    const query = useSubagents(agentId ?? "", Boolean(agentId));
+    const list = query.data?.subagents ?? [];
+    const running = list.filter((subagent) => subagent.state === "running").length;
+    const [now, setNow] = useState(Date.now);
+
+    useEffect(() => {
+      if (running === 0) return;
+      const timer = setInterval(() => setNow(Date.now()), 1000);
+      return () => clearInterval(timer);
+    }, [running]);
+
+    const summaryText =
+      list.length > 0
+        ? running > 0
+          ? t("subagents.summary", { total: list.length, running })
+          : t("subagents.summaryIdle", { total: list.length })
+        : "";
+
+    return (
+      <View style={{ width: layout.compact ? "100%" : 360, gap: space.sm }}>
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
+          <Text style={{ ...font.overline, color: colors.foregroundMuted }}>{upper(t("subagents.title"), locale)}</Text>
+          <View style={{ flex: 1 }} />
+          {summaryText ? (
+            <Text
+              numberOfLines={1}
+              style={{
+                ...font.caption,
+                ...tabular,
+                color: running > 0 ? colors.accent : colors.foregroundMuted,
+              }}
+            >
+              {summaryText}
+            </Text>
+          ) : null}
+        </View>
+
+        {query.isLoading && !query.data ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
+            <ActivityIndicator size="small" color={colors.foregroundMuted} />
+            <Text style={{ ...font.small, color: colors.foregroundMuted }}>{t("loading")}</Text>
+          </View>
+        ) : query.error && list.length === 0 ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.sm }}>
+            <Icon name="CircleAlert" size={14} color={colors.statusDanger} />
+            <Text numberOfLines={2} style={{ ...font.caption, color: colors.statusDanger, flex: 1 }}>
+              {errorMessage(query.error)}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => void query.refetch()}
+              style={(pressState) => ({
+                paddingHorizontal: space.sm,
+                paddingVertical: space.xs,
+                borderRadius: radius.sm,
+                backgroundColor:
+                  (pressState as { hovered?: boolean }).hovered || pressState.pressed
+                    ? tint(colors.foreground, 0.08)
+                    : tint(colors.foreground, 0.04),
+              })}
+            >
+              <Text style={{ ...font.caption, fontWeight: "500", color: colors.foreground }}>{t("retry")}</Text>
+            </Pressable>
+          </View>
+        ) : list.length === 0 ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.sm }}>
+            <Icon name="Bot" size={15} color={colors.foregroundMuted} />
+            <Text style={{ ...font.small, color: colors.foregroundMuted }}>{t("subagents.empty")}</Text>
+          </View>
+        ) : (
+          <ScrollView style={{ maxHeight: layout.compact ? 260 : 320 }} contentContainerStyle={{ gap: 2 }}>
+            {list.map((subagent) => {
+              const name = subagentDisplayName(subagent);
+              const stateColor = toneColor(colors, STATE_TONE[subagent.state]);
+              const stateText = t(`subagents.state.${subagent.state}`);
+              const meta = formatSubagentPopoverMeta(subagent, {
+                formatSteps: (count) => t("subagents.steps", { count }),
+                locale,
+                now,
+              });
+              const indent = subagentIndent(subagent.depth, layout.compact);
+              return (
+                <Pressable
+                  key={subagent.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={[name, stateText, meta].filter(Boolean).join(" · ")}
+                  onPress={() => {
+                    close();
+                    if (agentId) open(agentId, workspaceId, subagent.id);
+                  }}
+                  style={(pressState) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: space.sm,
+                    paddingVertical: 7,
+                    paddingRight: space.xs + 2,
+                    paddingLeft: space.xs + 2 + indent,
+                    borderRadius: radius.md,
+                    backgroundColor:
+                      (pressState as { hovered?: boolean }).hovered || pressState.pressed
+                        ? tint(colors.foreground, 0.06)
+                        : "transparent",
+                  })}
+                >
+                  <Icon name={STATE_ICON[subagent.state]} size={13} color={stateColor} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ ...font.small, fontWeight: "500", color: colors.foreground, flex: 1, minWidth: 0 }}
+                  >
+                    {name}
+                  </Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs + 2, flexShrink: 0 }}>
+                    <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "500", color: stateColor }}>
+                      {stateText}
+                    </Text>
+                    {meta ? (
+                      <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+                        {meta}
+                      </Text>
+                    ) : null}
+                    <Icon name="ChevronRight" size={13} color={tint(colors.foregroundMuted, 0.65)} />
+                  </View>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        )}
+
+        <View style={{ paddingTop: space.sm, borderTopWidth: 1, borderTopColor: tint(colors.foreground, 0.08) }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              close();
+              if (agentId) open(agentId, workspaceId);
+            }}
+            style={(pressState) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingVertical: space.xs + 2,
+              paddingHorizontal: space.xs + 2,
+              borderRadius: radius.md,
+              backgroundColor:
+                (pressState as { hovered?: boolean }).hovered || pressState.pressed
+                  ? tint(colors.accent, 0.1)
+                  : "transparent",
+            })}
+          >
+            <Text style={{ ...font.small, fontWeight: "500", color: colors.accent }}>
+              {t("subagents.openPanel")}
+            </Text>
+            <Icon name="ExternalLink" size={14} color={colors.accent} />
+          </Pressable>
+        </View>
+      </View>
+    );
+  }
+
+  return { SubagentCardRow, SubagentCheckRow, SubagentsPanel, SubagentsPopover, open };
 }
 
 function Empty({ colors, icon, text }: { colors: Colors; icon: string; text: string }) {

@@ -34,7 +34,7 @@ const commandLogo = { svg: antigravityLogoSvg("command") };
 
 export default function contribute(client: PluginClientContext) {
   const subagents = createSubagentViews(client);
-  const observation = observeAgents(client, subagents.open);
+  const observation = observeAgents(client, subagents.SubagentsPopover);
   const title = messages.message("title");
 
   function Screen(props: PluginSurfaceProps) {

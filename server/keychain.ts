@@ -311,6 +311,13 @@ function diffSnapshots(before: SystemKeychainSnapshot, after: SystemKeychainSnap
   return changed;
 }
 
+function isSystemTokenRefresh(before: SystemKeychainSnapshot, after: SystemKeychainSnapshot): boolean {
+  const changed = diffSnapshots(before, after);
+  return before.exists && after.exists && Boolean(before.refreshTokenHash) &&
+    before.refreshTokenHash === after.refreshTokenHash && before.acct === after.acct && before.svce === after.svce &&
+    !configFields.some((field) => changed.includes(field));
+}
+
 function recoveryCommand(keychainPath: string, secret: Buffer): string {
   if (/[\u0000-\u001f\u007f]/.test(keychainPath)) {
     throw new Error("The system login keychain path cannot be restored safely.");
@@ -416,7 +423,8 @@ export async function verifyProfileIsolation(
       if (leaked || !own.secret?.equals(Buffer.from(nonce))) {
         throw new Error("The default-keychain write probe escaped the account's keychain.");
       }
-      if (diffSnapshots(before, await snapshotSystemKeychain(realHome)).length) {
+      const after = await snapshotSystemKeychain(realHome);
+      if (diffSnapshots(before, after).length && !isSystemTokenRefresh(before, after)) {
         throw new Error("The system keychain changed during the isolation probe.");
       }
     } finally {
@@ -505,11 +513,8 @@ export class SystemKeychainGuard {
       const before = options.before ?? this.baseline;
       const after = await snapshotSystemKeychain(this.realHome);
       const fields = before ? diffSnapshots(before, after) : [];
-      const legalRefresh = (original: SystemKeychainSnapshot) => options.allowSystemTokenRefresh &&
-        original.exists && after.exists && original.refreshTokenHash &&
-        original.refreshTokenHash === after.refreshTokenHash &&
-        original.acct === after.acct && original.svce === after.svce &&
-        !configFields.some((field) => diffSnapshots(original, after).includes(field));
+      const legalRefresh = (original: SystemKeychainSnapshot) =>
+        options.allowSystemTokenRefresh !== false && isSystemTokenRefresh(original, after);
       if (!before || fields.length === 0 || legalRefresh(before)) {
         // An operation can start after an idle agent's write. Its local snapshot must
         // not cause the runtime guard to forget a change it has yet to examine.

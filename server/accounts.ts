@@ -10,7 +10,7 @@ import {
   type QuotaGroup,
   type SavedFiles,
 } from "../shared/contracts";
-import { agyVersion, probeAccount, readAccountEmail, readPlan, type AccountPlan, type ProbeResult } from "./agy";
+import { agyVersion, isEligibilityProbeError, probeAccount, readAccountEmail, readPlan, type AccountPlan, type ProbeResult } from "./agy";
 import {
   SystemKeychainGuard,
   hasProfileCredential,
@@ -30,7 +30,7 @@ import {
   scanAfterSignIn,
 } from "./profile";
 import { RETRYABLE_INPUT_PREFIX, SignInManager } from "./signin";
-import { AccountStore, orderedAccountIds, type StoredAccount } from "./store";
+import { AccountStore, orderedAccountIds, type StoreData, type StoredAccount } from "./store";
 
 const statusFile = () => path.join(dataDir(), "status.json");
 
@@ -52,6 +52,18 @@ const UNKNOWN: RuntimeStatus = {
   plan: null,
   planCheckedAt: null,
 };
+
+function withBannedDetail(status: RuntimeStatus, detail: string | null): RuntimeStatus {
+  return detail === null ? status : { ...status, status: "banned", statusDetail: detail, quota: null };
+}
+
+function setBannedDetail(data: StoreData, accountId: string, detail: string | null): void {
+  if (accountId === SYSTEM_ACCOUNT_ID) data.systemBannedDetail = detail;
+  else {
+    const account = data.accounts.find((entry) => entry.id === accountId);
+    if (account) account.bannedDetail = detail;
+  }
+}
 
 /** Plans rarely change: ask again after this long, or sooner while none is known. */
 const PLAN_MAX_AGE_MS = 6 * 60 * 60_000;
@@ -96,8 +108,14 @@ export class AccountService {
       try {
         const raw = JSON.parse(await fs.readFile(statusFile(), "utf8")) as Record<string, RuntimeStatus>;
         for (const [id, status] of Object.entries(raw)) {
+          if (!this.exists(id)) continue;
+          // A cleared ban may still appear in the debounced cache after a restart.
+          const bannedDetail = this.bannedDetail(id);
+          if (status.status === "banned" && bannedDetail === null) continue;
           // Older caches have no plan fields.
-          if (id === SYSTEM_ACCOUNT_ID || this.store.get(id)) this.runtime.set(id, { ...UNKNOWN, ...status });
+          const cached = { ...UNKNOWN, ...status };
+          if (cached.status === "error" && isEligibilityProbeError(cached.statusDetail ?? "")) cached.status = "limited";
+          this.runtime.set(id, withBannedDetail(cached, bannedDetail));
         }
       } catch {
         // No cache yet.
@@ -340,6 +358,41 @@ export class AccountService {
     );
   }
 
+  private bannedDetail(accountId: string): string | null {
+    return accountId === SYSTEM_ACCOUNT_ID
+      ? this.store.snapshot().systemBannedDetail
+      : this.store.get(accountId)?.bannedDetail ?? null;
+  }
+
+  isBanned(accountId: string): boolean {
+    return this.bannedDetail(accountId) !== null;
+  }
+
+  async markBanned(accountId: string, detail: string): Promise<void> {
+    if (!this.exists(accountId)) return;
+    const previous = this.knownStatus(accountId);
+    await this.store.update((data) => setBannedDetail(data, accountId, detail));
+    if (!this.exists(accountId)) return;
+    this.runtime.set(accountId, withBannedDetail({
+      ...(this.runtime.get(accountId) ?? UNKNOWN),
+      checkedAt: new Date().toISOString(),
+    }, detail));
+    this.emitStatus({ accountId, status: "banned", quota: null, signedInChanged: previous !== "banned" });
+    this.changed();
+  }
+
+  async clearBanned(accountId: string): Promise<boolean> {
+    if (!this.isBanned(accountId)) return false;
+    await this.store.update((data) => setBannedDetail(data, accountId, null));
+    const previous = this.runtime.get(accountId);
+    if (previous?.status === "banned") {
+      this.runtime.set(accountId, { ...previous, status: "unknown", statusDetail: null, checkedAt: null, quota: null });
+    }
+    this.emitStatus({ accountId, status: this.knownStatus(accountId), quota: this.knownQuota(accountId), signedInChanged: true });
+    this.changed();
+    return true;
+  }
+
   /** Re-checks sign-in and quota for one account. Concurrent calls of the same epoch share one probe. */
   refreshOne(accountId: string, options?: { forcePlan?: boolean; verifySignIn?: boolean }): Promise<void> {
     const epoch = this.epochOf(accountId);
@@ -372,7 +425,7 @@ export class AccountService {
         if (result.kind === "signed-out") {
           plan = null;
           planCheckedAt = null;
-        } else if (result.kind === "signed-in" && agy) {
+        } else if ((result.kind === "signed-in" || result.kind === "limited") && agy) {
           const otherAccount = email !== null && knownEmail !== null && email !== knownEmail;
           const age = planCheckedAt ? Date.now() - Date.parse(planCheckedAt) : Infinity;
           if (otherAccount || (options?.forcePlan && !plan) || age > (plan ? PLAN_MAX_AGE_MS : PLAN_RETRY_MS)) {
@@ -391,45 +444,49 @@ export class AccountService {
       }, { allowSystemTokenRefresh: system });
       if (!observed || !this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
       const { result, email, knownEmail, plan, planCheckedAt } = observed;
-      const nextStatus: RuntimeStatus = {
+      const previousStatus = this.knownStatus(accountId);
+      const newEmail = email && email !== knownEmail ? email : null;
+      const signedOut = result.kind === "signed-out";
+      const clearingSignIn = signedOut && (this.isBanned(accountId) || (!system && knownEmail !== null));
+      if (newEmail || result.kind === "banned" || clearingSignIn) {
+        await this.store.update((data) => {
+          if (this.epochOf(accountId) !== epoch) return;
+          const account = data.accounts.find((entry) => entry.id === accountId);
+          const storedEmail = system ? data.systemEmail : account?.email;
+          if (result.kind === "banned") setBannedDetail(data, accountId, result.detail);
+          else if (signedOut || (newEmail && storedEmail && newEmail !== storedEmail)) {
+            setBannedDetail(data, accountId, null);
+          }
+          if (system && newEmail) data.systemEmail = newEmail;
+          if (account && (signedOut || newEmail)) account.email = newEmail;
+        });
+      }
+      if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
+      const nextStatus = withBannedDetail({
         status: result.kind,
         statusDetail: result.kind === "signed-in" ? null : result.detail,
         checkedAt,
         quota: result.kind === "signed-in" ? result.quota : null,
         plan,
         planCheckedAt,
-      };
+      }, this.bannedDetail(accountId));
       this.runtime.set(accountId, nextStatus);
-      if (result.kind !== "signed-out" && email && email !== knownEmail) {
-        await this.store.update((data) => {
-          if (accountId === SYSTEM_ACCOUNT_ID) data.systemEmail = email;
-          else {
-            const account = data.accounts.find((entry) => entry.id === accountId);
-            if (account) account.email = email;
-          }
-        });
-      } else if (result.kind === "signed-out" && accountId !== SYSTEM_ACCOUNT_ID && knownEmail !== null) {
-        await this.store.update((data) => {
-          const account = data.accounts.find((entry) => entry.id === accountId);
-          if (account) account.email = null;
-        });
-      }
       this.emitStatus({
         accountId,
-        status: result.kind,
+        status: nextStatus.status,
         quota: nextStatus.quota,
-        signedInChanged: previous.status !== result.kind,
+        signedInChanged: previousStatus !== nextStatus.status,
       });
     })()
       .catch((error: unknown) => {
         if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
-        this.runtime.set(accountId, {
+        this.runtime.set(accountId, withBannedDetail({
           ...(this.runtime.get(accountId) ?? UNKNOWN),
           status: "error",
           statusDetail: error instanceof Error ? error.message : String(error),
           checkedAt: new Date().toISOString(),
           quota: null,
-        });
+        }, this.bannedDetail(accountId)));
       })
       .finally(() => {
         if (this.probing.get(accountId)?.task === task) this.probing.delete(accountId);
@@ -447,15 +504,18 @@ export class AccountService {
 
   /** Last known status without probing. */
   knownStatus(accountId: string): AccountSummary["status"] {
+    if (this.isBanned(accountId)) return "banned";
     return this.runtime.get(accountId)?.status ?? "unknown";
   }
 
   /** Last known quota, probing first when nothing is known yet. */
   async quotaFor(accountId: string, maxAgeMs: number): Promise<RuntimeStatus> {
     const current = this.runtime.get(accountId);
+    const bannedDetail = this.bannedDetail(accountId);
+    if (bannedDetail !== null) return withBannedDetail(current ?? UNKNOWN, bannedDetail);
     const age = current?.checkedAt ? Date.now() - Date.parse(current.checkedAt) : Infinity;
     if (!current || age > maxAgeMs) await this.refreshOne(accountId);
-    return this.runtime.get(accountId) ?? UNKNOWN;
+    return withBannedDetail(this.runtime.get(accountId) ?? UNKNOWN, this.bannedDetail(accountId));
   }
 
   async state(): Promise<AccountsState> {
@@ -469,7 +529,7 @@ export class AccountService {
     const defaultAccountId = defaultExists ? data.defaultAccountId : SYSTEM_ACCOUNT_ID;
     const byId = new Map<string, AccountSummary>();
 
-    const system = this.runtime.get(SYSTEM_ACCOUNT_ID) ?? UNKNOWN;
+    const system = withBannedDetail(this.runtime.get(SYSTEM_ACCOUNT_ID) ?? UNKNOWN, data.systemBannedDetail);
     byId.set(SYSTEM_ACCOUNT_ID, {
       id: SYSTEM_ACCOUNT_ID,
       label: data.systemLabel,
@@ -489,7 +549,10 @@ export class AccountService {
     });
 
     for (const account of data.accounts) {
-      const status = this.runtime.get(account.id) ?? UNKNOWN;
+      const current = this.runtime.get(account.id) ?? UNKNOWN;
+      const status = account.unsafeDetail === null
+        ? withBannedDetail(current, account.bannedDetail)
+        : { ...current, status: "error" as const, quota: null };
       byId.set(account.id, {
         id: account.id,
         label: account.label,
@@ -551,6 +614,7 @@ export class AccountService {
 
   /** Last known quota groups, without probing. */
   knownQuota(accountId: string): QuotaGroup[] | null {
+    if (this.isBanned(accountId)) return null;
     return this.runtime.get(accountId)?.quota ?? null;
   }
 
@@ -571,6 +635,7 @@ export class AccountService {
         email: null,
         credentialFiles: [],
         unsafeDetail: null,
+        bannedDetail: null,
         fallbackEnabled: true,
         orchestrator: null,
       });
@@ -705,6 +770,7 @@ export class AccountService {
         entry.credentialFiles = [];
         entry.email = null;
         entry.unsafeDetail = null;
+        entry.bannedDetail = null;
       }
     });
     this.runtime.set(accountId, { ...UNKNOWN, status: "signed-out", statusDetail: "Signed out" });
@@ -756,15 +822,19 @@ export class AccountService {
     await this.checkSignInFiles(accountId, outcome.submittedAt, systemEmailBefore);
     const epoch = this.bumpEpoch(accountId);
     this.probing.delete(accountId);
+    await this.clearBanned(accountId);
     await this.refreshOne(accountId, { forcePlan: true, verifySignIn: true });
     await this.checkSignInEmail(accountId, systemEmailBefore);
     if (this.epochOf(accountId) !== epoch) {
       throw new Error(this.store.get(accountId)?.unsafeDetail ?? "This sign-in was superseded.");
     }
     const status = this.runtime.get(accountId);
-    if (status?.status !== "signed-in") {
+    if (status?.status !== "signed-in" && status?.status !== "limited") {
       const detail = status?.statusDetail ?? "agy did not confirm the sign-in";
-      if (status?.status === "error" && (!isMacKeychainSupported() || await this.hasSignInFile(accountId))) {
+      if (
+        (status?.status === "error" || status?.status === "banned") &&
+        (!isMacKeychainSupported() || await this.hasSignInFile(accountId))
+      ) {
         throw new Error(`Signed in, but Antigravity rejected this account: ${detail}`);
       }
       throw new Error(

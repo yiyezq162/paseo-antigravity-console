@@ -142,12 +142,36 @@ const usageResponse = z.object({
 
 export type ProbeResult =
   | { kind: "signed-in"; quota: QuotaGroup[] }
+  | { kind: "limited"; detail: string }
+  | { kind: "banned"; detail: string }
   | { kind: "signed-out"; detail: string }
   | { kind: "error"; detail: string };
 
 const SIGN_IN_TEXT = /(authentication required|authentication failed|not signed in|sign in|log in|login)/i;
 /** agy prints this and then waits up to 60 s for a code; there is no point waiting. */
 export const NEEDS_SIGN_IN = /Authentication required|paste the authorization code/i;
+
+export function isTosBannedError(text: string): boolean {
+  return (
+    (/\b403\b|permission.?denied/i.test(text) && /violation of terms of service/i.test(text)) ||
+    /this service has been disabled in this account for violation of terms of service/i.test(text)
+  );
+}
+
+export function isRegionError(text: string): boolean {
+  return /not (?:currently )?available in your (?:location|country|region)|unsupported (?:region|location|country)|(?:location|country|region)[^.\n]*not supported/i.test(text);
+}
+
+export function isEligibilityProbeError(text: string): boolean {
+  return !isTosBannedError(text) && (isRegionError(text) || /eligibility check failed|not eligible|ineligible/i.test(text));
+}
+
+function probeFailureKind(detail: string): Exclude<ProbeResult["kind"], "signed-in"> {
+  if (SIGN_IN_TEXT.test(detail)) return "signed-out";
+  if (isTosBannedError(detail)) return "banned";
+  if (isEligibilityProbeError(detail)) return "limited";
+  return "error";
+}
 
 function firstMeaningfulLine(text: string): string {
   const line = text
@@ -189,19 +213,19 @@ export async function probeAccount(agyPath: string, accountId: string): Promise<
         };
       }
       const detail = parsed.error || parsed.response || `agy reported ${parsed.status}`;
-      if (SIGN_IN_TEXT.test(detail)) return { kind: "signed-out", detail: firstMeaningfulLine(detail) };
-      return { kind: "error", detail: firstMeaningfulLine(detail) };
+      return { kind: probeFailureKind(detail), detail: firstMeaningfulLine(detail) };
     } catch {
       // Fall through to the text checks below.
     }
   }
   const combined = `${result.stdout}\n${result.stderr}`;
-  if (SIGN_IN_TEXT.test(combined)) {
+  const kind = probeFailureKind(combined);
+  if (kind === "signed-out") {
     return { kind: "signed-out", detail: "Not signed in" };
   }
-  if (result.timedOut) return { kind: "error", detail: "agy did not answer within 25 seconds" };
+  if (kind === "error" && result.timedOut) return { kind, detail: "agy did not answer within 25 seconds" };
   return {
-    kind: "error",
+    kind,
     detail: firstMeaningfulLine(combined) || `agy exited with code ${String(result.code)}`,
   };
 }
@@ -234,7 +258,7 @@ const acpAuthenticate = z.object({
  * The Google AI plan of a signed-in account, for example "Google AI Ultra". `/usage` does not
  * report it. agy's ACP server advertises `_meta.antigravity.tier` and answers `authenticate` with
  * the account's tier, reusing the stored sign-in. For a signed-out account `authenticate` would
- * start a sign-in instead, so call this only after the quota probe found the account signed in.
+ * start a sign-in instead, so call this only after the probe reported a signed-in or limited account.
  * Returns null when agy does not report a plan.
  */
 export function readPlan(agyPath: string, accountId: string): Promise<AccountPlan | null> {

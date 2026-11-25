@@ -49,6 +49,8 @@ export interface SwitchInput {
   when: "now" | "after-turn";
   /** True when the user explicitly chose the account (bypasses automatic open redirect). */
   manual?: boolean;
+  /** Live account when it differs from the agent's saved selection. */
+  runningAccountId?: string;
 }
 
 export interface SwitchOutcome {
@@ -66,12 +68,12 @@ export async function switchAgentAccount(
   const target = service.requireAccount(input.accountId);
   if (target?.unsafeDetail) throw new Error(target.unsafeDetail);
   const accountLabel = service.labelOf(input.accountId);
-  if (target) {
-    // Moving an agent onto an account that cannot run would strand it there.
-    const status = await service.quotaFor(input.accountId, 5 * 60_000);
-    if (status.status === "signed-out") {
-      throw new Error(`Sign in to "${accountLabel}" in Antigravity accounts before moving an agent to it.`);
-    }
+  const status = target ? (await service.quotaFor(input.accountId, 5 * 60_000)).status : service.knownStatus(input.accountId);
+  if (target && status === "signed-out") {
+    throw new Error(`Sign in to "${accountLabel}" in Antigravity accounts before moving an agent to it.`);
+  }
+  if (!input.manual && status === "banned") {
+    throw new Error(`"${accountLabel}" is banned from Antigravity.`);
   }
   const handle = paseo.agents.ref(input.agentId);
   const refreshed = await handle.refresh();
@@ -82,7 +84,7 @@ export async function switchAgentAccount(
   }
   if (agent.archivedAt) throw new Error("That agent is archived.");
   const current = accountIdFromMetadata(agent.metadata);
-  if (current === input.accountId) {
+  if (current === input.accountId && (input.runningAccountId ?? current) === input.accountId) {
     pending.delete(input.agentId);
     return { result: "unchanged", accountLabel };
   }
@@ -143,11 +145,12 @@ export async function migrateAccountAgents(
   const target = service.requireAccount(input.toAccountId);
   if (target?.unsafeDetail) throw new Error(target.unsafeDetail);
   const targetLabel = service.labelOf(input.toAccountId);
-  if (target) {
-    const status = await service.quotaFor(input.toAccountId, 5 * 60_000);
-    if (status.status === "signed-out") {
-      throw new Error(`Sign in to "${targetLabel}" before migrating agents to it.`);
-    }
+  const status = target ? (await service.quotaFor(input.toAccountId, 5 * 60_000)).status : service.knownStatus(input.toAccountId);
+  if (status === "banned") {
+    throw new Error(`"${targetLabel}" is banned from Antigravity.`);
+  }
+  if (target && status === "signed-out") {
+    throw new Error(`Sign in to "${targetLabel}" before migrating agents to it.`);
   }
   const { entries } = await paseo.agents.list();
   let switched = 0;
@@ -186,6 +189,7 @@ export async function migrateAccountAgents(
 
 /** The fallback controller's part of the session-open path; kept as an interface to avoid an import cycle. */
 export interface OpenFallback {
+  setActiveAccounts(accounts: ReadonlyMap<string, string>): void;
   healthOf(accountId: string, model?: string | null): Promise<FallbackEvent["reason"] | null>;
   redirectForOpen(
     paseo: PaseoApi,
@@ -222,6 +226,7 @@ export function registerHooks(
   activeAccounts = new Map<string, string>(),
 ): Array<() => void> {
   const removers: Array<() => void> = [];
+  fallback?.setActiveAccounts(activeAccounts);
 
   // New Antigravity agents get the default account (or best fallback when configured & default is unavailable).
   removers.push(
@@ -241,19 +246,22 @@ export function registerHooks(
           if (better) chosen = better;
         }
       }
-      if (chosen === SYSTEM_ACCOUNT_ID) return undefined;
-      const account = service.store.get(chosen);
-      if (!account || account.unsafeDetail || service.knownStatus(account.id) === "signed-out") {
-        // A default that cannot run would make every new agent fail; leave it on the system sign-in.
+      if (chosen !== SYSTEM_ACCOUNT_ID) {
+        const account = service.store.get(chosen);
+        const status = service.knownStatus(chosen);
+        if (account && !account.unsafeDetail && status !== "signed-out" && status !== "banned") {
+          return { ...request, metadata: { ...metadata, [ACCOUNT_METADATA_KEY]: chosen } };
+        }
+      }
+      if (service.isBanned(SYSTEM_ACCOUNT_ID)) {
+        throw new Error("The system sign-in is banned from Antigravity. Choose another account.");
+      }
+      if (chosen !== SYSTEM_ACCOUNT_ID) {
         console.warn(
           `antigravity-accounts: default account ${chosen} cannot run; new agent stays on the system sign-in`,
         );
-        return undefined;
       }
-      return {
-        ...request,
-        metadata: { ...metadata, [ACCOUNT_METADATA_KEY]: chosen },
-      };
+      return undefined;
     }),
   );
 

@@ -28,7 +28,7 @@ import {
 import { ContextPopover, contextStore } from "./context";
 import { percent, tokens } from "./format";
 import { displayLabel } from "./labels";
-import { errorMessage, messages } from "./messages";
+import { accountStatusBadgeKey, errorMessage, isAccountUnavailable, messages } from "./messages";
 import { resolvePresets, shortModelLabel } from "./orchestrator";
 
 type AgentRow = {
@@ -151,10 +151,14 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
   function renderAccountPill(agent: ObservedAgent) {
     if (!agent.workspace) return;
     const current = accounts?.accounts.find((account) => account.id === agent.account);
-    const healthy = !current || (current.usable && current.status !== "signed-out");
+    const healthy = !current || !isAccountUnavailable(current);
     const choices: PluginButtonMenuEntry<PluginText>[] = (accounts?.accounts ?? []).map((account) => {
       const selected = account.id === agent.account;
-      const unavailable = !account.usable || account.status === "signed-out";
+      const unavailable = isAccountUnavailable(account);
+      const statusTag =
+        account.status === "limited" || account.status === "banned"
+          ? client.i18n.t(messages, accountStatusBadgeKey(account))
+          : null;
       const action = (when: "now" | "after-turn") => ({
         kind: "action" as const,
         onPress: () => switchTo(agent.id, account, when),
@@ -166,6 +170,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
           nameOf(account.label, account.kind),
           account.kind === "profile" && account.status === "signed-out" ? null : account.email,
           account.plan,
+          statusTag,
         ]
           .filter(Boolean)
           .join(" · "),
@@ -190,9 +195,16 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
       icon: "Settings2",
       behavior: { kind: "action", onPress: () => client.openScreen({ screenId: "accounts" }) },
     });
+    const pillTitle = !healthy
+      ? current?.status === "banned"
+        ? messages.message("pillBanned")
+        : messages.message("pillSignedOut")
+      : current?.status === "limited"
+        ? messages.message("pillLimited")
+        : messages.message("pill");
     const button: PluginButton<PluginText> = {
       icon: healthy ? "UserRound" : "UserX",
-      title: healthy ? messages.message("pill") : messages.message("pillSignedOut"),
+      title: pillTitle,
       label: current ? nameOf(current.label, current.kind) : agent.account,
       behavior: { kind: "menu", items: choices },
     };
@@ -640,7 +652,16 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
         return notify(
           client.i18n.t(messages, "choices", {
             label: curAccount ? nameOf(curAccount.label, curAccount.kind) : current,
-            list: list.map((account, index) => `${index + 1}. ${nameOf(account.label, account.kind)}`).join("\n"),
+            list: list
+              .map((account, index) => {
+                const name = nameOf(account.label, account.kind);
+                const tag =
+                  account.status === "limited" || account.status === "banned"
+                    ? ` (${client.i18n.t(messages, accountStatusBadgeKey(account))})`
+                    : "";
+                return `${index + 1}. ${name}${tag}`;
+              })
+              .join("\n"),
           }),
         );
       }
@@ -650,7 +671,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
       else if (!matches.length) matches = list.filter((account) => named(account).startsWith(input));
       if (matches.length !== 1) return notify(client.i18n.t(messages, matches.length ? "ambiguous" : "noMatch"));
       const target = matches[0]!;
-      if (!target.usable || target.status === "signed-out") {
+      if (isAccountUnavailable(target)) {
         return notify(target.statusDetail || client.i18n.t(messages, "unusable"));
       }
       const busy = agent.status === "running" || agent.status === "initializing";

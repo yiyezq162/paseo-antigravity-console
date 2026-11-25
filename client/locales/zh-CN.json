@@ -10,7 +10,8 @@
     "cli": "Antigravity CLI",
     "cliMissing": "未找到",
     "cliValue": "agy {{version}}",
-    "defaultUnavailable": "「{{label}}」未登录，新 agent 暂用系统登录"
+    "defaultUnavailable": "「{{label}}」未登录，新 agent 暂用系统登录",
+    "defaultBanned": "「{{label}}」已封禁，请为新 agent 选择其他默认账号"
   },
   "accountsHeading": "账号",
   "settingsHeading": "设置",
@@ -21,6 +22,9 @@
   },
   "status": {
     "signed-in": "已登录",
+    "limited": "受限但可用",
+    "limitedRegion": "地区受限 · 仍可用",
+    "banned": "已封禁",
     "signed-out": "未登录",
     "unknown": "未检查",
     "error": "检查失败"
@@ -71,6 +75,12 @@
   "callout": {
     "signedOutTitle": "未登录",
     "systemSignedOutBody": "在终端运行 agy 登录。",
+    "limitedTitle": "资格受限（仍可正常对话）",
+    "limitedRegionTitle": "地区受限（仍可正常对话）",
+    "limitedHint": "资格/额度探测失败，暂时无法显示额度；但通过 Paseo（ACP）仍可正常对话，账号保留在自动轮询池中。",
+    "limitedRegionHint": "该账号因地区限制导致资格/额度探测失败，暂时无法显示额度；但通过 Paseo（ACP）仍可正常对话，账号保留在自动轮询池中。",
+    "bannedTitle": "账号已封禁",
+    "bannedHint": "该账号因违反服务条款已被停用，已自动排除出自动轮询。重新登录或申诉恢复后可再次使用。",
     "errorTitle": "检查失败",
     "unusableTitle": "为保护系统登录已停用"
   },
@@ -78,7 +88,7 @@
     "region": {
       "badge": "地区不支持",
       "title": "Google 账号不在支持的地区",
-      "hint": "该 Google 账号的服务条款归属国家/地区（或当前网络出口）不在 Antigravity 支持范围内，因此无法加载额度，也无法发起对话。可前往 policies.google.com/terms 查看账号归属地，或在 policies.google.com/country-association-form 申请更改地区，也可改用支持地区的个人 Google 账号。"
+      "hint": "该 Google 账号的服务条款归属国家/地区（或当前网络出口）不在 Antigravity 支持范围内，因此暂时无法加载额度，但仍可尝试通过 Paseo 发起对话。可前往 policies.google.com/terms 查看账号归属地，或在 policies.google.com/country-association-form 申请更改地区，也可改用支持地区的个人 Google 账号。"
     },
     "age": {
       "badge": "需年龄验证",
@@ -172,6 +182,8 @@
   "account": "账号",
   "composerDescription": "{{detail}} · {{status}}",
   "pill": "Antigravity 账号",
+  "pillLimited": "Antigravity 账号（受限但可用）",
+  "pillBanned": "Antigravity 账号（已封禁）",
   "pillSignedOut": "Antigravity 账号（未登录）",
   "manage": "管理账号…",
   "now": "立即切换（会中断当前这一轮）",
@@ -332,6 +344,8 @@
     "reason": {
       "quota": "额度用完",
       "auth": "登录失效",
+      "banned": "账号已封禁",
+      "region": "地区受限",
       "transient": "连续出错",
       "error": "连续出错"
     }

@@ -5,6 +5,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AccountService } from "./accounts";
 import type { ProbeResult } from "./agy";
 import type { KeychainRuntime } from "./keychain";
+import { isEligibilityProbeError, isRegionError, isTosBannedError } from "./agy";
 
 const agy = vi.hoisted(() => ({ probeAccount: vi.fn(), readAccountEmail: vi.fn(), readPlan: vi.fn() }));
 vi.mock("./agy", async (original: () => Promise<typeof import("./agy")>) => ({ ...await original(), ...agy }));
@@ -178,8 +179,9 @@ it("creates and signs in with a separate keychain credential", async () => {
   expect(credentials.get(item(system))?.value).toBe(systemPayload);
 });
 
-it("reports an Antigravity eligibility rejection after OAuth and keeps the profile email", async () => {
+it("accepts a limited account after OAuth and clears an older ban", async () => {
   const account = await service.create("Work");
+  await service.markBanned(account.id, "Old ToS ban");
   const { loginId } = await service.startSignIn(account.id);
   const detail = "Eligibility check failed: Antigravity is not currently available in your location.";
   const email = "restricted@example.invalid";
@@ -187,14 +189,178 @@ it("reports an Antigravity eligibility rejection after OAuth and keeps the profi
     write(paths.profileKeychainPath(account.id), profilePayload);
     return { exitedCleanly: true, submittedAt: Date.now() - 10 };
   };
-  agy.probeAccount.mockResolvedValue({ kind: "error", detail } satisfies ProbeResult);
+  agy.probeAccount.mockResolvedValue({ kind: "limited", detail } satisfies ProbeResult);
   agy.readAccountEmail.mockImplementation(async (id: string) => id === account.id ? email : null);
+  agy.readPlan.mockResolvedValue({ id: "free", name: "Free" });
+
+  await service.submitSignIn(loginId, "code");
+  expect(service.knownStatus(account.id)).toBe("limited");
+  expect(await service.hasSignInFile(account.id)).toBe(true);
+  expect(service.store.get(account.id)).toMatchObject({ email, unsafeDetail: null, bannedDetail: null });
+  expect((await service.state()).accounts.find((entry) => entry.id === account.id)).toMatchObject({
+    status: "limited", statusDetail: detail, quota: null, plan: "Free", usable: true,
+  });
+  expect(credentials.get(item(system))?.value).toBe(systemPayload);
+});
+
+it("keeps an account banned when the new sign-in probe confirms a ban", async () => {
+  const account = await service.create("Work");
+  const { loginId } = await service.startSignIn(account.id);
+  const detail = "HTTP 403: service disabled for violation of Terms of Service";
+  submit = async () => {
+    write(paths.profileKeychainPath(account.id), profilePayload);
+    return { exitedCleanly: true, submittedAt: Date.now() - 10 };
+  };
+  agy.probeAccount.mockResolvedValue({ kind: "banned", detail } satisfies ProbeResult);
 
   await expect(service.submitSignIn(loginId, "code"))
     .rejects.toThrow(`Signed in, but Antigravity rejected this account: ${detail}`);
-  expect(service.knownStatus(account.id)).toBe("error");
-  expect(await service.hasSignInFile(account.id)).toBe(true);
-  expect(service.store.get(account.id)).toMatchObject({ email, unsafeDetail: null });
+  expect(service.store.get(account.id)?.bannedDetail).toBe(detail);
+});
+
+it("upgrades cached eligibility errors and loads older accounts without banned details", async () => {
+  const profileId = "a01010101";
+  await fs.mkdir(paths.dataDir(), { recursive: true });
+  await fs.writeFile(paths.storeFile(), JSON.stringify({
+    accounts: [{ id: profileId, label: "Old profile", createdAt: "2026-01-01" }],
+  }));
+  await fs.writeFile(path.join(paths.dataDir(), "status.json"), JSON.stringify({
+    [profileId]: { status: "error", statusDetail: "Eligibility check failed: unsupported country" },
+    [systemId]: { status: "error", statusDetail: "agy exited with code 1" },
+  }));
+  const { AccountService: Service } = await import("./accounts");
+  const restored = new Service();
+  await restored.init();
+  expect(restored.store.snapshot().systemBannedDetail).toBeNull();
+  expect(restored.store.get(profileId)?.bannedDetail).toBeNull();
+  expect(restored.knownStatus(profileId)).toBe("limited");
+  expect(restored.knownStatus(systemId)).toBe("error");
+  restored.dispose();
+});
+
+it("persists system and profile bans through restart and signed-in, limited or failed quota probes", async () => {
+  const account = await service.create("Work");
+  write(paths.profileKeychainPath(account.id), profilePayload);
+  agy.readAccountEmail.mockImplementation(async (id: string) => `${id}@example.invalid`);
+  await service.refreshOne(account.id);
+  await service.refreshOne(systemId);
+  const detail = "HTTP 403: service disabled for violation of Terms of Service";
+  const statusUpdated = vi.fn();
+  const changed = vi.fn();
+  service.onStatusUpdated(statusUpdated);
+  service.onChange(changed);
+  await service.markBanned(account.id, detail);
+  await service.markBanned(systemId, detail);
+  expect(statusUpdated).toHaveBeenCalledWith({ accountId: account.id, status: "banned", quota: null, signedInChanged: true });
+  expect(changed).toHaveBeenCalledTimes(2);
+  const { AccountService: Service } = await import("./accounts");
+  const restored = new Service();
+  vi.spyOn(restored, "agy").mockResolvedValue(path.join(tmp, "fake-agy"));
+  await restored.init();
+  expect(restored.store.snapshot().systemBannedDetail).toBe(detail);
+  expect(restored.store.get(account.id)?.bannedDetail).toBe(detail);
+
+  agy.probeAccount.mockClear();
+  for (const id of [systemId, account.id]) {
+    expect(restored.knownStatus(id)).toBe("banned");
+    expect(await restored.quotaFor(id, 0)).toMatchObject({ status: "banned", statusDetail: detail, quota: null });
+  }
+  expect(agy.probeAccount).not.toHaveBeenCalled();
+
+  const results: ProbeResult[] = [
+    { kind: "signed-in", quota: [] },
+    { kind: "limited", detail: "Unsupported region" },
+    { kind: "error", detail: "Could not connect" },
+  ];
+  for (const result of results) {
+    agy.probeAccount.mockResolvedValue(result);
+    await restored.refreshOne(account.id);
+    await restored.refreshOne(systemId);
+    for (const entry of (await restored.state()).accounts) {
+      expect(entry).toMatchObject({ status: "banned", statusDetail: detail, quota: null });
+    }
+  }
+  expect(restored.store.snapshot().systemBannedDetail).toBe(detail);
+  expect(restored.store.get(account.id)?.bannedDetail).toBe(detail);
+  restored.dispose();
+});
+
+it("clears the old ban when the probed identity changes or the account signs out", async () => {
+  const account = await service.create("Work");
+  write(paths.profileKeychainPath(account.id), profilePayload);
+  agy.readAccountEmail.mockResolvedValue("original@example.invalid");
+  await service.refreshOne(account.id);
+  await service.markBanned(account.id, "Old ToS ban");
+  agy.readAccountEmail.mockResolvedValue("replacement@example.invalid");
+  await service.refreshOne(account.id);
+  expect(service.store.get(account.id)).toMatchObject({ email: "replacement@example.invalid", bannedDetail: null });
+  expect(service.knownStatus(account.id)).toBe("signed-in");
+
+  await service.markBanned(account.id, "Old ToS ban");
+  await service.signOut(account.id);
+  expect(service.isBanned(account.id)).toBe(false);
+  expect(service.knownStatus(account.id)).toBe("signed-out");
+
+  await service.markBanned(systemId, "Old ToS ban");
+  agy.probeAccount.mockResolvedValue({ kind: "signed-out", detail: "Not signed in" } satisfies ProbeResult);
+  await service.refreshOne(systemId);
+  expect(service.isBanned(systemId)).toBe(false);
+  expect(service.knownStatus(systemId)).toBe("signed-out");
+});
+
+it("keeps profile isolation warnings visible when the account is also banned", async () => {
+  const account = await service.create("Work");
+  failIsolation = true;
+  await expect(service.startSignIn(account.id)).rejects.toThrow("write probe escaped");
+  await service.markBanned(account.id, "403: violation of Terms of Service");
+  const summary = (await service.state()).accounts.find((entry) => entry.id === account.id);
+  expect(summary).toMatchObject({ status: "error", statusDetail: expect.stringContaining("could not be verified"), quota: null, usable: false });
+  expect(service.knownStatus(account.id)).toBe("banned");
+});
+
+it("recognizes a ToS permission failure or the exact agy account-disabled warning", () => {
+  expect(isTosBannedError("PermissionDenied: disabled for violation of Terms of Service")).toBe(true);
+  expect(isTosBannedError("HTTP 403: disabled for violation of terms of service")).toBe(true);
+  expect(isTosBannedError("This service has been disabled in this account for violation of Terms of Service.")).toBe(true);
+  expect(isTosBannedError("HTTP 403: access forbidden")).toBe(false);
+  expect(isTosBannedError("Warning about a violation of Terms of Service")).toBe(false);
+  expect(isTosBannedError("This account was disabled for violation of Terms of Service")).toBe(false);
+  expect(isTosBannedError("Authentication failed: invalid credentials")).toBe(false);
+  expect(isEligibilityProbeError("HTTP 403: eligibility check failed after a violation of Terms of Service")).toBe(false);
+});
+
+it.each([
+  "not currently available in your location",
+  "not available in your country",
+  "unsupported region",
+  "User location is not supported",
+])("recognizes regional eligibility errors: %s", (detail: string) => {
+  expect(isRegionError(detail)).toBe(true);
+  expect(isEligibilityProbeError(detail)).toBe(true);
+});
+
+it("recognizes eligibility failures outside the region-specific messages", () => {
+  for (const detail of ["Eligibility check failed", "User is not eligible", "Account is ineligible"]) {
+    expect(isEligibilityProbeError(detail)).toBe(true);
+    expect(isRegionError(detail)).toBe(false);
+  }
+  expect(isEligibilityProbeError("HTTP 403: access forbidden")).toBe(false);
+});
+
+it.each([
+  ["signed-out", "Authentication failed: invalid credentials", true],
+  ["signed-out", "Authentication required: 403 disabled for violation of Terms of Service", false],
+  ["banned", "HTTP 403: disabled for violation of Terms of Service", true],
+  ["limited", "Eligibility check failed: unsupported country", true],
+  ["limited", "403 User location is not supported", false],
+  ["error", "HTTP 403: access forbidden", false],
+])("classifies agy probe output as %s", async (kind: string, detail: string, json: boolean) => {
+  const { probeAccount } = await vi.importActual("./agy") as typeof import("./agy");
+  const executable = path.join(tmp, "fake-agy");
+  const output = json ? JSON.stringify({ status: "ERROR", error: detail }) : detail;
+  const stream = json ? "stdout" : "stderr";
+  await fs.writeFile(executable, `#!/usr/bin/env node\nprocess.${stream}.write(${JSON.stringify(`${output}\n`)});\n`, { mode: 0o700 });
+  expect(await probeAccount(executable, systemId)).toMatchObject({ kind });
 });
 
 it("refuses to start a sign-in after isolation fails", async () => {
@@ -297,7 +463,7 @@ it("saves both system and profile emails when their usage probes fail", async ()
   write(paths.profileKeychainPath(account.id), profilePayload);
   const systemEmail = "system@example.invalid";
   const profileEmail = "work@example.invalid";
-  agy.probeAccount.mockResolvedValue({ kind: "error", detail: "Eligibility check failed" } satisfies ProbeResult);
+  agy.probeAccount.mockResolvedValue({ kind: "error", detail: "Quota probe disconnected" } satisfies ProbeResult);
   agy.readAccountEmail.mockImplementation(async (id: string) => id === systemId ? systemEmail : profileEmail);
 
   await service.refreshOne(systemId);

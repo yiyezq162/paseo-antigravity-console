@@ -200,8 +200,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const cardWidth = columns === 2 ? (contentWidth - gap) / 2 : contentWidth;
   const profiles = data?.accounts.filter((account) => account.kind === "profile") ?? [];
   const fallback = data?.accounts.find((account) => account.id === data.defaultAccountId);
-  const defaultUnavailable =
-    fallback && fallback.kind === "profile" && (!fallback.usable || fallback.status === "signed-out");
+  const defaultBanned = fallback?.status === "banned";
+  const defaultUnavailable = Boolean(
+    fallback &&
+      (defaultBanned || !fallback.usable || (fallback.kind === "profile" && fallback.status === "signed-out")),
+  );
   // An odd number of cards leaves room for the add tile beside the last one.
   const showAddTile = data !== undefined && (profiles.length === 0 || (columns === 2 && data.accounts.length % 2 === 1));
 
@@ -333,8 +336,14 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                   label={t("overview.default")}
                   value={data.defaultAccountId}
                   options={data.accounts
-                    .filter((account) => account.usable)
-                    .map((account) => ({ value: account.id, label: displayLabel(account.label, t, account.kind) }))}
+                    .filter((account) => account.usable && (account.status !== "banned" || account.id === data.defaultAccountId))
+                    .map((account) => ({
+                      value: account.id,
+                      label:
+                        account.status === "banned"
+                          ? `${displayLabel(account.label, t, account.kind)} · ${t("status.banned")}`
+                          : displayLabel(account.label, t, account.kind),
+                    }))}
                   onValueChange={(accountId) => {
                     void setDefault({ accountId })
                       .then(accept)
@@ -389,9 +398,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               {defaultUnavailable && fallback ? (
                 <Callout
                   colors={colors}
-                  tone="warning"
-                  icon="TriangleAlert"
-                  title={t("overview.defaultUnavailable", { label: displayLabel(fallback.label, t, fallback.kind) })}
+                  tone={defaultBanned ? "danger" : "warning"}
+                  icon={defaultBanned ? "ShieldAlert" : "TriangleAlert"}
+                  title={t(defaultBanned ? "overview.defaultBanned" : "overview.defaultUnavailable", {
+                    label: displayLabel(fallback.label, t, fallback.kind),
+                  })}
                 />
               ) : null}
             </View>

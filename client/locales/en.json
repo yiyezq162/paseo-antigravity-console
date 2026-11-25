@@ -10,7 +10,8 @@
     "cli": "Antigravity CLI",
     "cliMissing": "Not found",
     "cliValue": "agy {{version}}",
-    "defaultUnavailable": "“{{label}}” is not signed in; new agents use the system sign-in"
+    "defaultUnavailable": "“{{label}}” is not signed in; new agents use the system sign-in",
+    "defaultBanned": "“{{label}}” is banned; choose another default account for new agents"
   },
   "accountsHeading": "Accounts",
   "settingsHeading": "Settings",
@@ -21,6 +22,9 @@
   },
   "status": {
     "signed-in": "Signed in",
+    "limited": "Limited · Usable",
+    "limitedRegion": "Region limited · Usable",
+    "banned": "Banned",
     "signed-out": "Not signed in",
     "unknown": "Not checked",
     "error": "Check failed"
@@ -72,6 +76,12 @@
   "callout": {
     "signedOutTitle": "Not signed in",
     "systemSignedOutBody": "Run agy in a terminal to sign in.",
+    "limitedTitle": "Limited — still usable",
+    "limitedRegionTitle": "Region limited — still usable",
+    "limitedHint": "Eligibility and quota probing failed, so quota cannot be displayed right now. Conversations through Paseo (ACP) still work normally, and this account stays in the automatic fallback pool.",
+    "limitedRegionHint": "Eligibility and quota probing failed for this region, so quota cannot be displayed right now. Conversations through Paseo (ACP) still work normally, and this account stays in the automatic fallback pool.",
+    "bannedTitle": "Account banned",
+    "bannedHint": "This account has been disabled for a Terms of Service violation and is automatically excluded from fallback. Sign in again or appeal to restore access before using it again.",
     "errorTitle": "Check failed",
     "unusableTitle": "Turned off to protect the system sign-in"
   },
@@ -79,7 +89,7 @@
     "region": {
       "badge": "Unsupported region",
       "title": "Google account not in a supported region",
-      "hint": "This Google account's Terms of Service country (or current network exit) is outside Antigravity's supported regions, so quota cannot be loaded and turns cannot run. Check policies.google.com/terms, request a change at policies.google.com/country-association-form, or use a personal account in a supported region."
+      "hint": "This Google account's Terms of Service country (or current network exit) is outside Antigravity's supported regions, so quota cannot be loaded right now, though conversations through Paseo may still work. Check policies.google.com/terms, request a change at policies.google.com/country-association-form, or use a personal account in a supported region."
     },
     "age": {
       "badge": "Age check needed",
@@ -177,6 +187,8 @@
   "account": "Account",
   "composerDescription": "{{detail}} · {{status}}",
   "pill": "Antigravity account",
+  "pillLimited": "Antigravity account (limited, still usable)",
+  "pillBanned": "Antigravity account (banned)",
   "pillSignedOut": "Antigravity account (not signed in)",
   "manage": "Manage accounts…",
   "now": "Switch now (interrupts the turn)",
@@ -342,6 +354,8 @@
     "reason": {
       "quota": "quota used up",
       "auth": "sign-in rejected",
+      "banned": "account banned",
+      "region": "region restricted",
       "transient": "repeated errors",
       "error": "repeated errors"
     }

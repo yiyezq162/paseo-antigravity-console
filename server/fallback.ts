@@ -9,11 +9,13 @@ import {
   type AccountCooldown,
   type AccountSummary,
   type FallbackEvent,
+  type FallbackSettings,
   type FallbackStrategy,
   type QuotaGroup,
   type QuotaPool,
 } from "../shared/contracts";
 import type { AccountService } from "./accounts";
+import { isRegionError, isTosBannedError } from "./agy";
 import { switchAgentAccount, type PendingSwitches } from "./hooks";
 import type { PaseoApi } from "./types";
 
@@ -29,10 +31,36 @@ const TRANSIENT =
 
 export function classify(message: string, code?: string): FailureKind {
   const text = `${code ?? ""} ${message}`;
+  if (isTosBannedError(text)) return "banned";
   if (QUOTA.test(text)) return "quota";
+  if (isRegionError(text)) return "region";
   if (AUTH.test(text)) return "auth";
   if (TRANSIENT.test(text)) return "transient";
   return "error";
+}
+
+/** agy can surface a provider failure as an assistant warning and still complete the ACP turn. */
+async function inspectCompletedTurn(paseo: PaseoApi, agentId: string, turnId: string | null): Promise<{ failure: string | null } | null> {
+  const page = await paseo.agents.ref(agentId).timeline?.refetch?.({ direction: "tail", limit: 1, wholeTurns: true })
+    .catch(() => null);
+  if (!page || page.error) return null;
+  const { entries } = page;
+  const turn = turnId && entries.some((entry) => entry.turnId !== undefined)
+    ? entries.filter((entry) => entry.turnId === turnId)
+    : entries.slice(entries.findLastIndex(({ item }) => item.type === "user_message") + 1);
+  const items = turn.map(({ item }) => item);
+  if (!items.some((item) => item.type !== "user_message")) return null;
+
+  const error = items.find((item) => item.type === "error");
+  if (error) return { failure: error.message };
+  if (items.some((item) => item.type === "tool_call" || item.type === "reasoning")) return { failure: null };
+
+  const text = items.flatMap((item) => item.type === "assistant_message" ? [item.text] : []).join("").trim();
+  const warningPrefix = /^⚠\s+/;
+  if (text.length > 600 || !warningPrefix.test(text)) return { failure: null };
+  const message = text.replace(warningPrefix, "");
+  const reason = classify(message);
+  return { failure: reason === "banned" || reason === "region" || reason === "quota" || reason === "auth" ? message : null };
 }
 
 interface Chain {
@@ -128,6 +156,7 @@ export class FallbackController {
   /** Per-agent pending retry timer, canceled when a new turn starts or completes. */
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   private readonly redirectTimers = new Set<NodeJS.Timeout>();
+  private activeAccounts?: ReadonlyMap<string, string>;
   private noteSeq = 0;
 
   constructor(
@@ -136,6 +165,10 @@ export class FallbackController {
     private readonly models?: ModelSupport,
   ) {
     this.service.setCooldownProvider((accountId) => this.cooldownsOf(accountId));
+  }
+
+  setActiveAccounts(accounts: ReadonlyMap<string, string>): void {
+    this.activeAccounts = accounts;
   }
 
   /** Active (non-expired) cooldown entries for an account. */
@@ -234,32 +267,28 @@ export class FallbackController {
         this.cancelRetry(agent.id);
         this.chains.delete(agent.id);
       }),
-      server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+      server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
         if (!isAntigravityProvider(agent.provider)) return;
         this.cancelRetry(agent.id);
-        if (outcome.kind !== "failed") {
-          // A finished or canceled turn ends the chain; the user decides what happens next.
+        if (outcome.kind === "canceled") {
           this.chains.delete(agent.id);
           return;
         }
-        await this.service.init();
-        const settings = this.service.fallbackSettings();
-        if (!settings.enabled) return;
+        const accountId = this.activeAccounts?.get(agent.id) ?? accountIdFromMetadata(agent.metadata);
         try {
-          const snapshot = await paseo.agents
-            .ref(agent.id)
-            .refresh()
-            .catch(() => null);
-          const model = snapshot?.agent.model ?? null;
-          await this.handleFailure(
-            paseo,
-            agent.id,
-            accountIdFromMetadata(agent.metadata),
-            model,
-            outcome.error,
-            settings.retries,
-            settings.strategy,
-          );
+          await this.service.init();
+          if (outcome.kind === "completed") {
+            const turn = await inspectCompletedTurn(paseo, agent.id, turnId);
+            if (!turn) return;
+            if (turn.failure !== null) {
+              await this.handleFailure(paseo, agent.id, accountId, { message: turn.failure }, this.service.fallbackSettings());
+              return;
+            }
+            this.chains.delete(agent.id);
+            if (this.service.isBanned(accountId)) await this.service.clearBanned(accountId);
+            return;
+          }
+          await this.handleFailure(paseo, agent.id, accountId, outcome.error, this.service.fallbackSettings());
         } catch (error) {
           console.error(`antigravity-accounts: fallback for ${agent.id} failed`, error);
         }
@@ -274,20 +303,26 @@ export class FallbackController {
     paseo: PaseoApi,
     agentId: string,
     current: string,
-    model: string | null,
     error: { message: string; code?: string },
-    retries: number,
-    strategy: FallbackStrategy,
+    { enabled, retries, strategy }: FallbackSettings,
   ): Promise<void> {
     const reason = classify(error.message, error.code);
+    const message = error.message.slice(0, 400);
+    if (reason === "banned") await this.service.markBanned(current, message);
+    if (!enabled) return;
+
+    const snapshot = await paseo.agents.ref(agentId).refresh().catch(() => null);
+    const model = snapshot?.agent.model ?? null;
     const pool = quotaPoolForModel(model);
     const chain = this.chains.get(agentId) ?? { attempts: 0, tried: new Set<string>() };
     this.chains.set(agentId, chain);
     chain.tried.add(current);
     const fromLabel = this.service.labelOf(current);
-    const message = error.message.slice(0, 400);
-    // The failure may have changed the quota; the sidebar and the next choice should see it.
-    await this.service.refreshOne(current).catch(() => undefined);
+    if (reason === "region") this.setCooldown(current, "all", Date.now() + 10 * 60_000, reason);
+    if (reason !== "banned") {
+      // The failure may have changed the quota; the sidebar and the next choice should see it.
+      await this.service.refreshOne(current).catch(() => undefined);
+    }
 
     if ((reason === "transient" || reason === "error") && chain.attempts < retries) {
       chain.attempts += 1;
@@ -297,14 +332,16 @@ export class FallbackController {
       return;
     }
 
-    const cooldownPool: QuotaPool = reason === "auth" ? "all" : pool;
-    const until =
-      reason === "quota"
-        ? (resetOfExhausted(this.service.knownQuota(current), pool) ?? Date.now() + 30 * 60_000)
-        : reason === "auth"
-          ? Date.now() + 6 * 3_600_000
-          : Date.now() + 10 * 60_000;
-    this.setCooldown(current, cooldownPool, until, reason);
+    if (reason !== "banned" && reason !== "region") {
+      const cooldownPool: QuotaPool = reason === "auth" ? "all" : pool;
+      const until =
+        reason === "quota"
+          ? (resetOfExhausted(this.service.knownQuota(current), pool) ?? Date.now() + 30 * 60_000)
+          : reason === "auth"
+            ? Date.now() + 6 * 3_600_000
+            : Date.now() + 10 * 60_000;
+      this.setCooldown(current, cooldownPool, until, reason);
+    }
 
     // Keep trying candidates when one fails to open (e.g. an account that lacks the agent's model).
     for (;;) {
@@ -324,7 +361,9 @@ export class FallbackController {
       }
       chain.tried.add(next);
       try {
-        await switchAgentAccount(paseo, this.service, this.pending, { agentId, accountId: next, when: "now" });
+        await switchAgentAccount(paseo, this.service, this.pending, {
+          agentId, accountId: next, when: "now", runningAccountId: current,
+        });
       } catch (switchError) {
         console.warn(
           `antigravity-accounts: fallback candidate ${next} could not take ${agentId}:`,
@@ -375,17 +414,17 @@ export class FallbackController {
       if (tried.has(id)) continue;
       if (!account.fallbackEnabled) continue;
       if (this.activeCooldown(id, pool)) continue;
-      if (!account.usable || account.status === "signed-out") continue;
+      if (!account.usable || account.status === "signed-out" || account.status === "banned") continue;
       if (this.models?.supportsModel(id, model) === false) continue;
       if (id !== SYSTEM_ACCOUNT_ID && account.status === "unknown") {
         // Never checked: look once before sending work there.
         await this.service.refreshOne(id).catch(() => undefined);
       }
-      const known = this.service.knownQuota(id);
-      if (exhausted(known, pool)) continue;
       const fresh = (await this.service.state()).accounts.find((entry) => entry.id === id);
-      if (!fresh || fresh.status === "signed-out" || !fresh.usable || !fresh.fallbackEnabled) continue;
+      if (!fresh || !fresh.usable || !fresh.fallbackEnabled || fresh.status === "signed-out" || fresh.status === "banned") continue;
       if (this.models?.supportsModel(id, model) === false) continue;
+      const known = fresh.quota;
+      if (exhausted(known, pool)) continue;
       candidates.push({
         id,
         orderIndex: index,
@@ -398,21 +437,25 @@ export class FallbackController {
     if (strategy === "quota") {
       candidates.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
     } else if (strategy === "reset") {
-      candidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+      candidates.sort((a, b) =>
+        (a.soonestReset === b.soonestReset ? 0 : a.soonestReset < b.soonestReset ? -1 : 1) ||
+        b.score - a.score || a.orderIndex - b.orderIndex,
+      );
     }
     return candidates[0]!.id;
   }
 
   /**
    * Why an account cannot take a session right now, or null. Uses only what is already known:
-   * a missing sign-in file, a signed-out or unsafe account, an exhausted quota, or a cooldown.
+   * a ban, a missing sign-in file, a signed-out or unsafe account, an exhausted quota, or a cooldown.
    */
   async healthOf(accountId: string, model?: string | null): Promise<FailureKind | null> {
     const pool = quotaPoolForModel(model);
-    const cooling = this.activeCooldown(accountId, pool);
-    if (cooling) return cooling.reason;
     const state = await this.service.state();
     const account = state.accounts.find((entry) => entry.id === accountId);
+    if (account?.status === "banned") return "banned";
+    const cooling = this.activeCooldown(accountId, pool);
+    if (cooling) return cooling.reason;
     if (!account || !account.usable || account.status === "signed-out") return "auth";
     if (account.kind === "profile" && !(await this.service.hasSignInFile(accountId))) return "auth";
     if (exhausted(this.service.knownQuota(accountId), pool)) return "quota";

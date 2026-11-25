@@ -109,6 +109,12 @@ export function createUsageSource(service: AccountService): UsageSourceRegistrat
           detail: "Not signed in. Open Antigravity accounts to sign in.",
         });
       }
+      if (status.status === "limited") {
+        return unavailable({ kind: "no_quota", detail: status.statusDetail ?? "Antigravity quota is unavailable for this account" });
+      }
+      if (status.status === "banned") {
+        return { status: "error", error: status.statusDetail ?? "This account is banned from Antigravity" };
+      }
       return { status: "error", error: status.statusDetail ?? "Could not read Antigravity quota" };
     },
   };

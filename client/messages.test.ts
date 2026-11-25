@@ -1,6 +1,13 @@
 vi.mock("@getpaseo/plugin/client", () => ({ defineTranslations: (value: unknown) => value }));
 
-import { classifyAccountError, errorMessage, stripSignedInRejectedPrefix } from "./messages";
+import {
+  accountStatusBadgeKey,
+  classifyAccountError,
+  errorMessage,
+  isAccountUnavailable,
+  isRegionLimited,
+  stripSignedInRejectedPrefix,
+} from "./messages";
 
 describe("errorMessage", () => {
   it("strips Paseo RPC wrapper prefix and trailing metadata pairs", () => {
@@ -76,6 +83,10 @@ describe("classifyAccountError", () => {
     ).toBe("region");
     expect(classifyAccountError("Unsupported country for Antigravity")).toBe("region");
     expect(classifyAccountError("Your country is not supported")).toBe("region");
+    expect(classifyAccountError("Antigravity is not available in your country.")).toBe("region");
+    expect(classifyAccountError("This feature is not available in your region.")).toBe("region");
+    expect(classifyAccountError("Your location is currently not supported.")).toBe("region");
+    expect(classifyAccountError("Region is not supported for this account.")).toBe("region");
   });
 
   it("classifies 18+ age verification errors", () => {
@@ -100,6 +111,11 @@ describe("classifyAccountError", () => {
     expect(classifyAccountError("Account has been suspended due to Terms of Service violation.")).toBe("restricted");
     expect(classifyAccountError("HTTP 403 PERMISSION_DENIED: access was revoked")).toBe("restricted");
     expect(classifyAccountError("This account is banned or terminated.")).toBe("restricted");
+    expect(
+      classifyAccountError(
+        "transport error (PermissionDenied, HTTP 403): This service has been disabled in this account for violation of Terms of Service.",
+      ),
+    ).toBe("restricted");
   });
 
   it("classifies generic eligibility failures when no more specific cause matches", () => {
@@ -123,5 +139,50 @@ describe("classifyAccountError", () => {
     expect(classifyAccountError("")).toBeNull();
     expect(classifyAccountError("   ")).toBeNull();
     expect(classifyAccountError("Unexpected JSON parse failure")).toBeNull();
+  });
+});
+
+describe("account status helpers", () => {
+  const regionDetail =
+    "Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.";
+  const banDetail =
+    "transport error (PermissionDenied, HTTP 403): This service has been disabled in this account for violation of Terms of Service.";
+
+  it("identifies region-limited accounts only when status is limited and detail matches region", () => {
+    expect(isRegionLimited({ status: "limited", statusDetail: regionDetail })).toBe(true);
+    expect(isRegionLimited({ status: "limited", statusDetail: "Eligibility check failed: unknown" })).toBe(false);
+    expect(isRegionLimited({ status: "error", statusDetail: regionDetail })).toBe(false);
+    expect(isRegionLimited({ status: "signed-in", statusDetail: null })).toBe(false);
+  });
+
+  it("treats signed-in and limited accounts as available, and banned/signed-out/unusable accounts as unavailable", () => {
+    expect(isAccountUnavailable({ usable: true, status: "signed-in" })).toBe(false);
+    expect(isAccountUnavailable({ usable: true, status: "limited" })).toBe(false);
+    expect(isAccountUnavailable({ usable: true, status: "unknown" })).toBe(false);
+    expect(isAccountUnavailable({ usable: true, status: "banned" })).toBe(true);
+    expect(isAccountUnavailable({ usable: true, status: "signed-out" })).toBe(true);
+    expect(isAccountUnavailable({ usable: false, status: "signed-in" })).toBe(true);
+  });
+
+  it("selects the right status badge translation key for each account state", () => {
+    expect(accountStatusBadgeKey({ usable: false, status: "signed-in", statusDetail: null })).toBe(
+      "callout.unusableTitle",
+    );
+    expect(accountStatusBadgeKey({ usable: true, status: "signed-in", statusDetail: null })).toBe("status.signed-in");
+    expect(accountStatusBadgeKey({ usable: true, status: "limited", statusDetail: regionDetail })).toBe(
+      "status.limitedRegion",
+    );
+    expect(accountStatusBadgeKey({ usable: true, status: "limited", statusDetail: "Eligibility check failed" })).toBe(
+      "status.limited",
+    );
+    expect(accountStatusBadgeKey({ usable: true, status: "banned", statusDetail: banDetail })).toBe("status.banned");
+    expect(accountStatusBadgeKey({ usable: true, status: "signed-out", statusDetail: null })).toBe("status.signed-out");
+    expect(accountStatusBadgeKey({ usable: true, status: "unknown", statusDetail: null })).toBe("status.unknown");
+    expect(accountStatusBadgeKey({ usable: true, status: "error", statusDetail: "Request timed out" })).toBe(
+      "errorKind.network.badge",
+    );
+    expect(accountStatusBadgeKey({ usable: true, status: "error", statusDetail: "Unexpected failure" })).toBe(
+      "status.error",
+    );
   });
 });

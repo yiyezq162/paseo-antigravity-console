@@ -12,7 +12,7 @@ import {
 } from "../shared/contracts";
 import type { ObservedAgent } from "./agents";
 import { displayLabel } from "./labels";
-import { errorMessage, messages } from "./messages";
+import { accountStatusBadgeKey, errorMessage, isAccountUnavailable, messages } from "./messages";
 import { font, mono, radius, space, tint, type Colors } from "./theme";
 import { Badge, Button, Callout, Divider, Muted } from "./ui";
 
@@ -314,9 +314,7 @@ export function AccountAgentsDialog({
   const toast = useToast();
   const migrate = useRpc(migrateAccountAgentsRpc);
   const label = displayLabel(account.label, t, account.kind);
-  const targets = accounts.filter(
-    (entry) => entry.id !== account.id && entry.usable && entry.status !== "signed-out",
-  );
+  const targets = accounts.filter((entry) => entry.id !== account.id && !isAccountUnavailable(entry));
   const [targetId, setTargetId] = useState<string>(targets[0]?.id ?? "");
   const [mode, setMode] = useState<"after-turn" | "idle-only" | "now">("after-turn");
   const [busy, setBusy] = useState(false);
@@ -430,7 +428,13 @@ export function AccountAgentsDialog({
                   value={targetId}
                   options={targets.map((entry) => ({
                     value: entry.id,
-                    label: [displayLabel(entry.label, t, entry.kind), entry.plan].filter(Boolean).join(" · "),
+                    label: [
+                      displayLabel(entry.label, t, entry.kind),
+                      entry.plan,
+                      entry.status === "limited" ? t(accountStatusBadgeKey(entry)) : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
                   }))}
                   onValueChange={setTargetId}
                   disabled={busy}

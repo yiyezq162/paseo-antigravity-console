@@ -231,7 +231,12 @@ export function SignIn({
 
         {error ? (
           errorKind ? (
-            <Callout colors={colors} tone="danger" icon="CircleAlert" title={t(`errorKind.${errorKind}.title`)}>
+            <Callout
+              colors={colors}
+              tone={errorKind === "region" ? "warning" : "danger"}
+              icon={errorKind === "region" ? "TriangleAlert" : errorKind === "restricted" ? "ShieldAlert" : "CircleAlert"}
+              title={t(`errorKind.${errorKind}.title`)}
+            >
               <Text style={{ ...font.small, lineHeight: 19, color: tint(colors.foreground, 0.84) }}>
                 {t(`errorKind.${errorKind}.hint`)}
               </Text>
@@ -240,7 +245,7 @@ export function SignIn({
                   marginTop: space.xs,
                   paddingTop: space.xs + 2,
                   borderTopWidth: 1,
-                  borderTopColor: tint(colors.statusDanger, 0.18),
+                  borderTopColor: tint(errorKind === "region" ? colors.statusWarning : colors.statusDanger, 0.18),
                 }}
               >
                 <Text

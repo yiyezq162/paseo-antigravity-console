@@ -18,6 +18,7 @@ const storedAccountSchema = z.object({
   credentialFiles: z.array(z.string()).default([]),
   /** Set when a sign-in landed outside the profile; the account is not launched while set. */
   unsafeDetail: z.string().nullable().default(null),
+  bannedDetail: z.string().nullable().default(null),
   /** Whether automatic fallback may switch turns onto this account. */
   fallbackEnabled: z.boolean().default(true),
   /** Per-account Orchestrator override; null inherits the global settings.json choice. */
@@ -29,6 +30,7 @@ const storeSchema = z.object({
   defaultAccountId: z.string().default(SYSTEM_ACCOUNT_ID),
   systemLabel: z.string().default("System sign-in"),
   systemEmail: z.string().nullable().default(null),
+  systemBannedDetail: z.string().nullable().default(null),
   systemFallbackEnabled: z.boolean().default(true),
   /** Explicit display & fallback priority order of account ids (including "default"). */
   order: z.array(z.string()).default([]),

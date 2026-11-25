@@ -164,7 +164,15 @@ export class OrchestratorSettings {
     const cached = this.catalogs.get(accountId);
     if (!cached) return null;
     const normalized = model.trim().toLowerCase().replace(/^antigravity\//, "");
-    return cached.models.some((entry) => entry.id.toLowerCase() === normalized || entry.label.toLowerCase() === normalized);
+    const hasEffort = EFFORT_SUFFIX.test(normalized);
+    return cached.models.some((entry) => {
+      const id = entry.id.toLowerCase();
+      if (id === normalized || entry.label.toLowerCase() === normalized) return true;
+      return !hasEffort && (
+        id.replace(EFFORT_SUFFIX, "") === normalized ||
+        entry.label.replace(LABEL_EFFORT, "$1").trim().toLowerCase() === normalized
+      );
+    });
   }
 
   private catalog(accountId: string, identity: string, refresh: boolean): Promise<CatalogModel[] | null> {
@@ -204,7 +212,9 @@ export class OrchestratorSettings {
   async state(refresh = false): Promise<OrchestratorState> {
     await this.service.init();
     const accountState = await this.service.state();
-    const accounts = accountState.accounts.filter((account) => account.usable && account.status !== "signed-out");
+    const accounts = accountState.accounts.filter(
+      (account) => account.usable && account.status !== "signed-out" && account.status !== "banned",
+    );
     const catalogs = new Map<string, CatalogModel[]>();
     let error: string | null = null;
     await Promise.all(

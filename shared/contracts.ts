@@ -66,6 +66,10 @@ export const quotaGroupSchema = z.object({
 export const accountStatusSchema = z.enum([
   /** agy answered with this account's quota. */
   "signed-in",
+  /** Quota or eligibility could not be checked, but the account can still take turns. */
+  "limited",
+  /** Antigravity disabled service for this account for a Terms of Service violation. */
+  "banned",
   /** agy asked to sign in. */
   "signed-out",
   /** Never checked yet. */
@@ -74,7 +78,7 @@ export const accountStatusSchema = z.enum([
   "error",
 ]);
 
-export const failureReasonSchema = z.enum(["quota", "auth", "transient", "error"]);
+export const failureReasonSchema = z.enum(["quota", "auth", "banned", "region", "transient", "error"]);
 export type FailureReason = z.infer<typeof failureReasonSchema>;
 
 export const accountCooldownSchema = z.object({
@@ -102,7 +106,7 @@ export const accountSummarySchema = z.object({
   email: z.string().nullable(),
   /** The account's Google AI plan as agy names it, for example "Google AI Pro"; null until known. */
   plan: z.string().nullable(),
-  /** Human-readable reason for status "error" or "signed-out", or a safety warning. */
+  /** Human-readable status detail or a profile isolation warning. */
   statusDetail: z.string().nullable(),
   /** ISO timestamp of the last status check. */
   checkedAt: z.string().nullable(),

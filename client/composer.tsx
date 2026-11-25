@@ -2,7 +2,7 @@ import { useComposer, useTranslation, type PluginComposer } from "@getpaseo/plug
 import { Select } from "@getpaseo/plugin/client/ui";
 import { ACCOUNT_METADATA_KEY, isAntigravityProvider } from "../shared/contracts";
 import { displayLabel } from "./labels";
-import { messages } from "./messages";
+import { accountStatusBadgeKey, isAccountUnavailable, messages } from "./messages";
 import { useAccounts } from "./useAccounts";
 
 function DraftAccount({ composer }: { composer: PluginComposer }) {
@@ -11,11 +11,17 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
   if (!data) return null;
   const selected = composer.agent.metadata[ACCOUNT_METADATA_KEY];
   const activeValue = typeof selected === "string" ? selected : data.defaultAccountId;
-  // Offer usable accounts that are not known to be signed out (keep the currently selected one visible if already picked).
+  // Offer usable accounts that are not signed out or banned (keep the currently selected one visible if already picked).
   const selectable = data.accounts.filter(
-    (account) => account.usable && (account.status !== "signed-out" || account.id === activeValue),
+    (account) => !isAccountUnavailable(account) || (account.usable && account.id === activeValue),
   );
-  const candidates = selectable.length > 0 ? selectable : data.accounts.filter((account) => account.usable);
+  const fallbackCandidates = data.accounts.filter((account) => account.usable && account.status !== "banned");
+  const candidates =
+    selectable.length > 0
+      ? selectable
+      : fallbackCandidates.length > 0
+        ? fallbackCandidates
+        : data.accounts.filter((account) => account.usable);
   const options = candidates.map((account) => {
     const email = account.kind === "profile" && account.status === "signed-out" ? null : account.email;
     return {
@@ -23,7 +29,7 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
       label: displayLabel(account.label, t, account.kind),
       description: t("composerDescription", {
         detail: [email ?? t(`kind.${account.kind}`), account.plan].filter(Boolean).join(" · "),
-        status: t(`status.${account.status}`),
+        status: t(accountStatusBadgeKey(account)),
       }),
     };
   });

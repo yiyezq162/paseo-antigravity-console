@@ -5,7 +5,12 @@ import type { AccountSummary, QuotaBucket, QuotaGroup } from "../shared/contract
 import { percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
 import { antigravityLogoSvg } from "./logo";
-import { classifyAccountError, messages } from "./messages";
+import {
+  accountStatusBadgeKey,
+  classifyAccountError,
+  isRegionLimited,
+  messages,
+} from "./messages";
 import { font, mono, radius, remainingTone, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
 import { Avatar, Badge, Bar, Button, Callout, Card, Divider, hueFor, IconButton, Muted } from "./ui";
 
@@ -29,11 +34,47 @@ function statusTone(account: AccountSummary): Tone {
   switch (account.status) {
     case "signed-in":
       return "success";
+    case "limited":
+      return "warning";
+    case "banned":
     case "error":
       return "danger";
     default:
       return "neutral";
   }
+}
+
+function StatusDetailBlock({
+  colors,
+  detail,
+  borderColor,
+}: {
+  colors: Colors;
+  detail: string;
+  borderColor: string;
+}) {
+  return (
+    <View
+      style={{
+        marginTop: space.xs,
+        paddingTop: space.xs + 2,
+        borderTopWidth: 1,
+        borderTopColor: borderColor,
+      }}
+    >
+      <Text
+        selectable
+        style={{
+          fontFamily: mono,
+          fontSize: 11,
+          lineHeight: 16,
+          color: tint(colors.foregroundMuted, 0.85),
+        }}
+      >
+        {detail}
+      </Text>
+    </View>
+  );
 }
 
 type KnownWindow = "weekly" | "5h" | "daily" | "monthly";
@@ -234,13 +275,10 @@ export function AccountCard({
   const { t, locale } = useTranslation(messages);
   const isProfile = account.kind === "profile";
   const signedIn = account.status === "signed-in";
+  const regionLimited = isRegionLimited(account);
   const errorKind = account.usable && account.status === "error" ? classifyAccountError(account.statusDetail) : null;
   const tone = statusTone(account);
-  const statusLabel = !account.usable
-    ? t("callout.unusableTitle")
-    : errorKind
-      ? t(`errorKind.${errorKind}.badge`)
-      : t(`status.${account.status}`);
+  const statusLabel = t(accountStatusBadgeKey(account));
   const name = displayLabel(account.label, t, account.kind);
   const justChecked = account.checkedAt !== null && now - Date.parse(account.checkedAt) < 45_000;
   const activeCooldowns = account.cooldowns.filter((item) => Date.parse(item.until) > now);
@@ -248,7 +286,7 @@ export function AccountCard({
   const menuItems: Array<{ id: CardAction; label: string; icon: string; danger?: boolean }> = [
     { id: "rename", label: t("action.rename"), icon: "PenLine" },
   ];
-  if (!account.isDefaultForNewAgents && account.usable) {
+  if (!account.isDefaultForNewAgents && account.usable && account.status !== "banned") {
     menuItems.push({ id: "makeDefault", label: t("action.makeDefault"), icon: "Star" });
   }
   if (canMoveUp) menuItems.push({ id: "moveUp", label: t("action.moveUp"), icon: "ArrowUp" });
@@ -267,7 +305,9 @@ export function AccountCard({
   if (isProfile) {
     menuItems.push({ id: "orchestratorOverride", label: t("action.orchestratorOverride"), icon: "Workflow" });
     menuItems.push({ id: "recoverFiles", label: t("action.recoverFiles"), icon: "FolderInput" });
-    if (signedIn) menuItems.push({ id: "signIn", label: t("action.signInAgain"), icon: "LogIn" });
+    if (signedIn || account.status === "limited" || account.status === "banned") {
+      menuItems.push({ id: "signIn", label: t("action.signInAgain"), icon: "LogIn" });
+    }
     if (account.status !== "signed-out") menuItems.push({ id: "signOut", label: t("action.signOut"), icon: "LogOut" });
     menuItems.push({ id: "remove", label: t("action.remove"), icon: "Trash2", danger: true });
   }
@@ -366,6 +406,37 @@ export function AccountCard({
           >
             {isProfile ? null : <Muted colors={colors}>{t("callout.systemSignedOutBody")}</Muted>}
           </Callout>
+        ) : account.status === "limited" ? (
+          <Callout
+            colors={colors}
+            tone="warning"
+            icon="TriangleAlert"
+            title={t(regionLimited ? "callout.limitedRegionTitle" : "callout.limitedTitle")}
+          >
+            <Text style={{ ...font.small, lineHeight: 19, color: tint(colors.foreground, 0.84) }}>
+              {t(regionLimited ? "callout.limitedRegionHint" : "callout.limitedHint")}
+            </Text>
+            {account.statusDetail ? (
+              <StatusDetailBlock
+                colors={colors}
+                detail={account.statusDetail}
+                borderColor={tint(colors.statusWarning, 0.18)}
+              />
+            ) : null}
+          </Callout>
+        ) : account.status === "banned" ? (
+          <Callout colors={colors} tone="danger" icon="ShieldAlert" title={t("callout.bannedTitle")}>
+            <Text style={{ ...font.small, lineHeight: 19, color: tint(colors.foreground, 0.84) }}>
+              {t("callout.bannedHint")}
+            </Text>
+            {account.statusDetail ? (
+              <StatusDetailBlock
+                colors={colors}
+                detail={account.statusDetail}
+                borderColor={tint(colors.statusDanger, 0.18)}
+              />
+            ) : null}
+          </Callout>
         ) : account.status === "error" ? (
           <Callout
             colors={colors}
@@ -380,26 +451,11 @@ export function AccountCard({
             ) : null}
             {account.statusDetail ? (
               errorKind ? (
-                <View
-                  style={{
-                    marginTop: space.xs,
-                    paddingTop: space.xs + 2,
-                    borderTopWidth: 1,
-                    borderTopColor: tint(colors.statusDanger, 0.18),
-                  }}
-                >
-                  <Text
-                    selectable
-                    style={{
-                      fontFamily: mono,
-                      fontSize: 11,
-                      lineHeight: 16,
-                      color: tint(colors.foregroundMuted, 0.85),
-                    }}
-                  >
-                    {account.statusDetail}
-                  </Text>
-                </View>
+                <StatusDetailBlock
+                  colors={colors}
+                  detail={account.statusDetail}
+                  borderColor={tint(colors.statusDanger, 0.18)}
+                />
               ) : (
                 <Text selectable style={{ ...font.small, color: colors.foregroundMuted }}>
                   {account.statusDetail}

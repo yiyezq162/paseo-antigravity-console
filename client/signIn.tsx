@@ -6,7 +6,7 @@ import { ActivityIndicator, Text, View } from "react-native";
 import { cancelSignInRpc, startSignInRpc, submitSignInRpc, type AccountSummary, type AccountsState } from "../shared/contracts";
 import { relative } from "./format";
 import { displayLabel } from "./labels";
-import { errorMessage, messages } from "./messages";
+import { classifyAccountError, errorMessage, messages } from "./messages";
 import { font, mono, radius, space, tint, type Colors } from "./theme";
 import { Button, Callout, Muted } from "./ui";
 
@@ -115,6 +115,7 @@ export function SignIn({
   }, [account.id, attempt, start, cancel]);
 
   const expired = session ? Date.parse(session.expiresAt) <= now : false;
+  const errorKind = error ? classifyAccountError(error) : null;
 
   async function finish() {
     if (!login.current || busy) return;
@@ -229,7 +230,35 @@ export function SignIn({
         ) : null}
 
         {error ? (
-          <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} />
+          errorKind ? (
+            <Callout colors={colors} tone="danger" icon="CircleAlert" title={t(`errorKind.${errorKind}.title`)}>
+              <Text style={{ ...font.small, lineHeight: 19, color: tint(colors.foreground, 0.84) }}>
+                {t(`errorKind.${errorKind}.hint`)}
+              </Text>
+              <View
+                style={{
+                  marginTop: space.xs,
+                  paddingTop: space.xs + 2,
+                  borderTopWidth: 1,
+                  borderTopColor: tint(colors.statusDanger, 0.18),
+                }}
+              >
+                <Text
+                  selectable
+                  style={{
+                    fontFamily: mono,
+                    fontSize: 11,
+                    lineHeight: 16,
+                    color: tint(colors.foregroundMuted, 0.85),
+                  }}
+                >
+                  {error}
+                </Text>
+              </View>
+            </Callout>
+          ) : (
+            <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} />
+          )
         ) : null}
 
         <View style={{ flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap", gap: space.sm, marginTop: space.sm }}>

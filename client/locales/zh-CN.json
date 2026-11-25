@@ -74,6 +74,38 @@
     "errorTitle": "检查失败",
     "unusableTitle": "为保护系统登录已停用"
   },
+  "errorKind": {
+    "region": {
+      "badge": "地区不支持",
+      "title": "Google 账号不在支持的地区",
+      "hint": "该 Google 账号的服务条款归属国家/地区（或当前网络出口）不在 Antigravity 支持范围内，因此无法加载额度，也无法发起对话。可前往 policies.google.com/terms 查看账号归属地，或在 policies.google.com/country-association-form 申请更改地区，也可改用支持地区的个人 Google 账号。"
+    },
+    "age": {
+      "badge": "需年龄验证",
+      "title": "需要完成 18+ 年龄验证",
+      "hint": "Antigravity 要求年满 18 周岁，未通过前无法加载额度。请前往 myaccount.google.com/age-verification 完成验证后再刷新。"
+    },
+    "workspace": {
+      "badge": "组织账号受限",
+      "title": "Workspace / 组织账号受限",
+      "hint": "企业或学校 Google Workspace 账号可能受管理员策略限制，导致无法加载额度。请改用个人 @gmail.com 账号，或联系管理员开通权限。"
+    },
+    "restricted": {
+      "badge": "账号受限",
+      "title": "账号可能已被停用或封禁",
+      "hint": "Google 拒绝了该账号的 Antigravity 权限（常见于服务条款或风控限制），因此无法加载额度或使用服务。请检查账号状态、停用非官方客户端/中转，或通过 Google 申诉渠道申请恢复。"
+    },
+    "ineligible": {
+      "badge": "无使用资格",
+      "title": "账号不满足 Antigravity 使用资格",
+      "hint": "Google 登录已成功，但资格校验未通过，因此无法加载额度（常见原因：账号归属地区不支持、未完成 18+ 年龄验证、Workspace 策略限制或账号受限）。"
+    },
+    "network": {
+      "badge": "网络异常",
+      "title": "连接超时或网络异常",
+      "hint": "无法连接 Antigravity 服务，暂时无法加载额度。请检查当前网络或代理设置后点击刷新重试。"
+    }
+  },
   "empty": {
     "title": "添加另一个 Google 账号"
   },

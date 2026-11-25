@@ -1,6 +1,6 @@
 vi.mock("@getpaseo/plugin/client", () => ({ defineTranslations: (value: unknown) => value }));
 
-import { errorMessage } from "./messages";
+import { classifyAccountError, errorMessage, stripSignedInRejectedPrefix } from "./messages";
 
 describe("errorMessage", () => {
   it("strips Paseo RPC wrapper prefix and trailing metadata pairs", () => {
@@ -50,5 +50,78 @@ describe("errorMessage", () => {
       errorMessage(new Error("Request failed: requestType=plugin.rpc.invoke.request code=handler_error")),
     ).toBe("Request failed: requestType=plugin.rpc.invoke.request code=handler_error");
     expect(errorMessage("code=handler_error")).toBe("code=handler_error");
+  });
+});
+
+describe("stripSignedInRejectedPrefix", () => {
+  it("strips the sign-in rejection wrapper while keeping the inner detail", () => {
+    expect(
+      stripSignedInRejectedPrefix(
+        "Signed in, but Antigravity rejected this account: Eligibility check failed: not available",
+      ),
+    ).toBe("Eligibility check failed: not available");
+    expect(stripSignedInRejectedPrefix("Signed in, but Antigravity rejected this account:   ")).toBe(
+      "Signed in, but Antigravity rejected this account:",
+    );
+  });
+});
+
+describe("classifyAccountError", () => {
+  it("classifies unsupported region errors and prioritizes region over generic ineligible", () => {
+    const raw =
+      "Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.";
+    expect(classifyAccountError(raw)).toBe("region");
+    expect(
+      classifyAccountError(`Signed in, but Antigravity rejected this account: ${raw}`),
+    ).toBe("region");
+    expect(classifyAccountError("Unsupported country for Antigravity")).toBe("region");
+    expect(classifyAccountError("Your country is not supported")).toBe("region");
+  });
+
+  it("classifies 18+ age verification errors", () => {
+    expect(
+      classifyAccountError("Eligibility check failed: Age verification is required to use this service."),
+    ).toBe("age");
+    expect(classifyAccountError("Users under 18 cannot access Antigravity.")).toBe("age");
+    expect(classifyAccountError("Account is not old enough.")).toBe("age");
+  });
+
+  it("classifies Workspace and managed organization errors", () => {
+    expect(
+      classifyAccountError("Eligibility check failed: Google Workspace accounts are blocked by admin policy."),
+    ).toBe("workspace");
+    expect(classifyAccountError("Signed in, but Antigravity rejected this account: Managed account disabled by administrator.")).toBe(
+      "workspace",
+    );
+    expect(classifyAccountError("School account cannot enroll.")).toBe("workspace");
+  });
+
+  it("classifies suspended, banned, or restricted account errors", () => {
+    expect(classifyAccountError("Account has been suspended due to Terms of Service violation.")).toBe("restricted");
+    expect(classifyAccountError("HTTP 403 PERMISSION_DENIED: access was revoked")).toBe("restricted");
+    expect(classifyAccountError("This account is banned or terminated.")).toBe("restricted");
+  });
+
+  it("classifies generic eligibility failures when no more specific cause matches", () => {
+    expect(
+      classifyAccountError("Signed in, but Antigravity rejected this account: Eligibility check failed: unknown reason."),
+    ).toBe("ineligible");
+    expect(classifyAccountError("Your current account is not eligible for Antigravity.")).toBe("ineligible");
+    expect(classifyAccountError("Account is ineligible.")).toBe("ineligible");
+  });
+
+  it("classifies network, timeout, and upstream 5xx errors", () => {
+    expect(classifyAccountError("agy did not answer within 15s")).toBe("network");
+    expect(classifyAccountError("Request timed out while contacting backend")).toBe("network");
+    expect(classifyAccountError("fetch failed: ECONNRESET")).toBe("network");
+    expect(classifyAccountError("Upstream returned 503 Service Unavailable")).toBe("network");
+  });
+
+  it("returns null for empty or unrecognized errors", () => {
+    expect(classifyAccountError(null)).toBeNull();
+    expect(classifyAccountError(undefined)).toBeNull();
+    expect(classifyAccountError("")).toBeNull();
+    expect(classifyAccountError("   ")).toBeNull();
+    expect(classifyAccountError("Unexpected JSON parse failure")).toBeNull();
   });
 });

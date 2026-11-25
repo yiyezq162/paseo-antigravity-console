@@ -75,6 +75,38 @@
     "errorTitle": "Check failed",
     "unusableTitle": "Turned off to protect the system sign-in"
   },
+  "errorKind": {
+    "region": {
+      "badge": "Unsupported region",
+      "title": "Google account not in a supported region",
+      "hint": "This Google account's Terms of Service country (or current network exit) is outside Antigravity's supported regions, so quota cannot be loaded and turns cannot run. Check policies.google.com/terms, request a change at policies.google.com/country-association-form, or use a personal account in a supported region."
+    },
+    "age": {
+      "badge": "Age check needed",
+      "title": "18+ age verification required",
+      "hint": "Antigravity requires an account verified as 18+, so quota cannot be loaded until verified. Complete verification at myaccount.google.com/age-verification, then refresh."
+    },
+    "workspace": {
+      "badge": "Workspace restricted",
+      "title": "Workspace or managed account restricted",
+      "hint": "Work or school Google Workspace accounts may be blocked by admin policy, so quota cannot be loaded. Use a personal @gmail.com account or contact your admin."
+    },
+    "restricted": {
+      "badge": "Restricted",
+      "title": "Account may be suspended or restricted",
+      "hint": "Google denied Antigravity access for this account (often due to Terms of Service or abuse enforcement), so quota cannot be loaded or used. Check account standing or submit a reinstatement appeal."
+    },
+    "ineligible": {
+      "badge": "Ineligible",
+      "title": "Account not eligible for Antigravity",
+      "hint": "Google sign-in succeeded, but the eligibility check failed, so quota cannot be loaded (common causes: unsupported account region, 18+ age check, Workspace policy, or account restriction)."
+    },
+    "network": {
+      "badge": "Network error",
+      "title": "Network or timeout error",
+      "hint": "Could not reach Antigravity, so quota could not be loaded. Check your network or proxy settings and refresh."
+    }
+  },
   "empty": {
     "title": "Add another Google account"
   },

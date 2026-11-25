@@ -5,8 +5,8 @@ import type { AccountSummary, QuotaBucket, QuotaGroup } from "../shared/contract
 import { percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
 import { antigravityLogoSvg } from "./logo";
-import { messages } from "./messages";
-import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
+import { classifyAccountError, messages } from "./messages";
+import { font, mono, radius, remainingTone, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
 import { Avatar, Badge, Bar, Button, Callout, Card, Divider, hueFor, IconButton, Muted } from "./ui";
 
 export type CardAction =
@@ -234,8 +234,13 @@ export function AccountCard({
   const { t, locale } = useTranslation(messages);
   const isProfile = account.kind === "profile";
   const signedIn = account.status === "signed-in";
+  const errorKind = account.usable && account.status === "error" ? classifyAccountError(account.statusDetail) : null;
   const tone = statusTone(account);
-  const statusLabel = account.usable ? t(`status.${account.status}`) : t("callout.unusableTitle");
+  const statusLabel = !account.usable
+    ? t("callout.unusableTitle")
+    : errorKind
+      ? t(`errorKind.${errorKind}.badge`)
+      : t(`status.${account.status}`);
   const name = displayLabel(account.label, t, account.kind);
   const justChecked = account.checkedAt !== null && now - Date.parse(account.checkedAt) < 45_000;
   const activeCooldowns = account.cooldowns.filter((item) => Date.parse(item.until) > now);
@@ -362,8 +367,45 @@ export function AccountCard({
             {isProfile ? null : <Muted colors={colors}>{t("callout.systemSignedOutBody")}</Muted>}
           </Callout>
         ) : account.status === "error" ? (
-          <Callout colors={colors} tone="danger" icon="CircleAlert" title={t("callout.errorTitle")}>
-            {account.statusDetail ? <Muted colors={colors}>{account.statusDetail}</Muted> : null}
+          <Callout
+            colors={colors}
+            tone="danger"
+            icon="CircleAlert"
+            title={errorKind ? t(`errorKind.${errorKind}.title`) : t("callout.errorTitle")}
+          >
+            {errorKind ? (
+              <Text style={{ ...font.small, lineHeight: 19, color: tint(colors.foreground, 0.84) }}>
+                {t(`errorKind.${errorKind}.hint`)}
+              </Text>
+            ) : null}
+            {account.statusDetail ? (
+              errorKind ? (
+                <View
+                  style={{
+                    marginTop: space.xs,
+                    paddingTop: space.xs + 2,
+                    borderTopWidth: 1,
+                    borderTopColor: tint(colors.statusDanger, 0.18),
+                  }}
+                >
+                  <Text
+                    selectable
+                    style={{
+                      fontFamily: mono,
+                      fontSize: 11,
+                      lineHeight: 16,
+                      color: tint(colors.foregroundMuted, 0.85),
+                    }}
+                  >
+                    {account.statusDetail}
+                  </Text>
+                </View>
+              ) : (
+                <Text selectable style={{ ...font.small, color: colors.foregroundMuted }}>
+                  {account.statusDetail}
+                </Text>
+              )
+            ) : null}
           </Callout>
         ) : null}
 

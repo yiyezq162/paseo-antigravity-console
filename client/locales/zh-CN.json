@@ -414,7 +414,13 @@
       "kill_other": "停止了 {{count}} 个子代理",
       "killAll": "停止了全部子代理",
       "killAllCount_other": "停止了全部 {{count}} 个子代理",
-      "other": "管理子代理 · {{action}}"
+      "other": "管理子代理 · {{action}}",
+      "swarmStatus": "查看了 Swarm 状态",
+      "swarmKill": "停止了 Swarm 成员",
+      "swarmTitle": "设置了 Swarm 标题",
+      "swarmModel": "切换了 Swarm 模型",
+      "swarmModels": "查看了 Swarm 可用模型",
+      "swarmOther": "管理 Swarm · {{action}}"
     },
     "tokens": {
       "input": "新输入",

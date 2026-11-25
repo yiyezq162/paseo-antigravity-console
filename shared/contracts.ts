@@ -772,6 +772,7 @@ export const subagentCheckSchema = z.object({
   action: z.string(),
   /** States reported by that check, keyed by subagent id. */
   states: z.array(z.object({ id: z.string(), role: z.string().nullable(), state: z.string() })),
+  detail: z.string().nullable().optional(),
   status: z.enum(["running", "completed", "failed", "canceled"]),
 });
 export type SubagentCheck = z.infer<typeof subagentCheckSchema>;

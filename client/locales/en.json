@@ -429,7 +429,13 @@
       "killAll": "Stopped all subagents",
       "killAllCount_one": "Stopped all ({{count}} subagent)",
       "killAllCount_other": "Stopped all ({{count}} subagents)",
-      "other": "Managed subagents · {{action}}"
+      "other": "Managed subagents · {{action}}",
+      "swarmStatus": "Checked swarm",
+      "swarmKill": "Stopped swarm worker",
+      "swarmTitle": "Named swarm",
+      "swarmModel": "Switched swarm model",
+      "swarmModels": "Checked swarm models",
+      "swarmOther": "Managed swarm · {{action}}"
     },
     "tokens": {
       "input": "New input",

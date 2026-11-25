@@ -15,12 +15,13 @@ import type { PaseoApi } from "./types";
 /**
  * agy runs subagents as conversations of their own. Every conversation keeps a JSON-lines log at
  * `brain/<id>/.system_generated/logs/transcript.jsonl` (agy hands the same path to the parent model).
- * A parent's log holds each `invoke_subagent` call and the id of the conversation it created; a
- * child reports back with `send_message`, which lands in the parent's `messages/` folder.
+ * A parent's log holds its `invoke_subagent` and `swarm` calls. agy also persists subagent
+ * descriptors, a swarm roster, and reports sent through the inbox or swarm board.
  */
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CREATED_ID = /Created the following subagent:[\s\S]*?"conversationId"\s*:\s*"([0-9a-f-]{36})"/i;
+const SWARM_CREATED_ID = /"(?:conversation_id|conversationId)"\s*:\s*"([0-9a-f-]{36})"/gi;
 const TIME_HEADER = /^(?:(?:Created|Completed) At: [^\n]*\n)+/;
 /** A child with no new step for this long is no longer running, whatever its last step says. */
 const STALE_MS = 12 * 60_000;
@@ -58,8 +59,24 @@ interface Child {
   role: string | null;
   type: string | null;
   task: string;
-  /** Set when the parent stopped it with `manage_subagents` (`kill` or `kill_all`). */
+  isSwarm?: boolean;
+  modelHint?: string;
+  /** Discovery time when agy has not created the worker's own log or database yet. */
+  discoveredAt?: number;
+  /** An empty string means agy recorded the stop without a timestamp. */
   killedAt: string | null;
+}
+
+interface SwarmMember {
+  id: string;
+  model: string | null;
+  killed: boolean;
+  discoveredAt?: number;
+}
+
+interface Report {
+  at: string | null;
+  content: string;
 }
 
 interface CachedLog {
@@ -80,6 +97,70 @@ function logPath(conversationId: string): string {
 
 function inboxDir(conversationId: string): string {
   return path.join(brainDir(conversationId), ".system_generated", "messages");
+}
+
+function swarmDir(conversationId: string): string {
+  return path.join(brainDir(conversationId), ".system_generated", "swarm");
+}
+
+function jsonObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function textField(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function childId(value: Record<string, unknown>, parentId: string): string | null {
+  const id = value.conversation_id ?? value.conversationId;
+  return typeof id === "string" && UUID.test(id) && id.toLowerCase() !== parentId.toLowerCase() ? id : null;
+}
+
+async function readObject(file: string): Promise<Record<string, unknown> | null> {
+  try {
+    return jsonObject(JSON.parse(await fs.readFile(file, "utf8")));
+  } catch {
+    return null;
+  }
+}
+
+async function swarmMembers(parentId: string): Promise<Map<string, SwarmMember>> {
+  const file = path.join(swarmDir(parentId), "members.json");
+  const roster = await readObject(file);
+  const members = new Map<string, SwarmMember>();
+  const records = jsonObject(roster?.members);
+  if (!records) return members;
+  const discoveredAt = (await fs.stat(file).catch(() => null))?.mtimeMs;
+  for (const [name, value] of Object.entries(records)) {
+    const record = jsonObject(value);
+    if (!record) continue;
+    const id = childId(record, parentId);
+    if (id) members.set(name, { id, model: textField(record.model), killed: record.killed === true, discoveredAt });
+  }
+  return members;
+}
+
+async function childDescriptors(parentId: string): Promise<Array<Child & { spawnStepIndex: number }>> {
+  const dir = path.join(brainDir(parentId), ".system_generated", "subagents");
+  const names = await fs.readdir(dir).catch(() => [] as string[]);
+  const descriptors = await Promise.all(names.filter((name) => name.endsWith(".json")).sort().map(async (name) => {
+    const file = path.join(dir, name);
+    const record = await readObject(file);
+    if (!record) return null;
+    const id = childId(record, parentId);
+    if (!id) return null;
+    const descriptor = jsonObject(record.subagentDescriptor ?? record.descriptor);
+    return {
+      id,
+      role: textField(descriptor?.role),
+      type: textField(descriptor?.typeName),
+      task: "",
+      discoveredAt: (await fs.stat(file).catch(() => null))?.mtimeMs,
+      killedAt: typeof record.state === "string" && /KILLED|STOPPED|TERMINATED|CANCELED|DEAD/i.test(record.state) ? "" : null,
+      spawnStepIndex: typeof record.spawnStepIndex === "number" ? record.spawnStepIndex : Number.MAX_SAFE_INTEGER,
+    };
+  }));
+  return descriptors.filter((entry) => entry !== null).sort((a, b) => a.spawnStepIndex - b.spawnStepIndex);
 }
 
 /**
@@ -154,6 +235,38 @@ function stripTimes(text: string): string {
   return text.replace(TIME_HEADER, "").trim();
 }
 
+/** Reads both the JSON roster printed by `swarm add` and partially logged tool results. */
+function swarmAddWorkers(content: string, parentId: string): Map<string, string | null> {
+  const workers = new Map<string, string | null>();
+  for (const match of content.matchAll(SWARM_CREATED_ID)) {
+    const id = match[1]!;
+    if (UUID.test(id) && id.toLowerCase() !== parentId.toLowerCase()) workers.set(id, null);
+  }
+  function visit(value: unknown): void {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    const record = jsonObject(value);
+    if (!record) return;
+    const id = childId(record, parentId);
+    if (id) workers.set(id, textField(record.name) ?? workers.get(id) ?? null);
+    for (const item of Object.values(record)) visit(item);
+  }
+  const start = content.search(/[\[{]/);
+  const end = Math.max(content.lastIndexOf("}"), content.lastIndexOf("]"));
+  if (start < 0 || end < start) return workers;
+  try {
+    visit(JSON.parse(content.slice(start, end + 1)));
+  } catch {
+    // A tool result can contain several JSON objects, or end in a truncated one.
+    for (const [object] of content.matchAll(/\{[^{}]*\}/g)) {
+      try { visit(JSON.parse(object)); } catch { /* Keep the id found in the text. */ }
+    }
+  }
+  return workers;
+}
+
 function clip(text: string | null | undefined, max: number): string | null {
   if (!text) return null;
   const trimmed = text.trim();
@@ -171,11 +284,18 @@ function messageBody(content: string): string {
   return (request ?? content).trim();
 }
 
-/** Whether a conversation's first message came from `parentId` (agy names the sender). */
+/** A swarm worker can receive a board notification before its first message from the parent. */
 function sentBy(rows: readonly Row[], parentId: string): boolean | null {
-  const first = rows.find((row) => row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT");
-  if (!first?.content) return null;
-  return first.content.includes(`sender=${parentId}`);
+  let anotherParent = false;
+  for (const row of rows) {
+    if (row.type !== "SYSTEM_MESSAGE" && row.type !== "USER_INPUT") continue;
+    for (const [, sender] of (row.content ?? "").matchAll(/\bsender=([0-9a-f-]{36})(?![0-9a-f-])/gi)) {
+      if (!sender || !UUID.test(sender)) continue;
+      if (sender.toLowerCase() === parentId.toLowerCase()) return true;
+      anotherParent = true;
+    }
+  }
+  return anotherParent ? false : null;
 }
 
 /** Roles and types `manage_subagents` listed, by conversation id. */
@@ -299,18 +419,22 @@ export class SubagentReader {
    * response gets one result line, in call order, before the next response; an `invoke_subagent`
    * result names the conversation it created.
    */
-  private async children(conversationId: string): Promise<Child[]> {
-    const log = await this.rows(conversationId);
-    if (!log) return [];
-    const found: Child[] = [];
+  private async children(conversationId: string, members: ReadonlyMap<string, SwarmMember>): Promise<Child[]> {
+    const [log, descriptors] = await Promise.all([this.rows(conversationId), childDescriptors(conversationId)]);
+    const found = new Map<string, Child>();
     const killed = new Map<string, string>();
+    const killedWorkers = new Map<string, string>();
     const listed = new Map<string, { role: string | null; type: string | null }>();
     let queue: ToolCall[] = [];
-    for (const row of log.rows) {
+    for (const row of log?.rows ?? []) {
       if (row.type === "PLANNER_RESPONSE") {
         // A result that never arrived must not shift the next response's pairing.
         queue = [...(row.tool_calls ?? [])];
         for (const call of queue) {
+          if (call.name === "swarm" && argText(call, "action") === "kill") {
+            const name = argText(call, "name");
+            if (name) killedWorkers.set(name, row.created_at ?? "");
+          }
           if (call.name !== "manage_subagents") continue;
           const action = argText(call, "Action");
           const at = row.created_at ?? "";
@@ -321,7 +445,7 @@ export class SubagentReader {
             }
           } else if (action === "kill_all") {
             // Every subagent spawned before this `kill_all` call was terminated.
-            for (const child of found) {
+            for (const child of found.values()) {
               if (!killed.has(child.id)) killed.set(child.id, at);
             }
           }
@@ -335,10 +459,33 @@ export class SubagentReader {
         for (const [id, entry] of listedRoles(row.content)) listed.set(id, entry);
         continue;
       }
+      if (call.name === "swarm" && argText(call, "action") === "add") {
+        const workers = swarmAddWorkers(row.content, conversationId);
+        const name = argText(call, "name");
+        const brief = argText(call, "brief");
+        const modelHint = argText(call, "model") ?? undefined;
+        const tasks = argValue(call.args?.tasks);
+        const count = argValue(call.args?.n);
+        const batch = workers.size > 1 || (typeof count === "number" && count > 1) || (Array.isArray(tasks) && tasks.length > 1);
+        const discoveredAt = parseTime(row.created_at) || undefined;
+        let index = 0;
+        for (const [id, resultName] of workers) {
+          const role = resultName ?? (name && batch ? `${name}-${index + 1}` : name);
+          const task = Array.isArray(tasks) ? textField(tasks[index]) : null;
+          index += 1;
+          if (found.has(id)) continue;
+          found.set(id, {
+            id, role, type: "swarm", isSwarm: true, modelHint, discoveredAt,
+            task: [task, brief].filter(Boolean).join("\n\n"),
+            killedAt: null,
+          });
+        }
+        continue;
+      }
       if (call.name !== "invoke_subagent") continue;
       const id = CREATED_ID.exec(row.content)?.[1];
-      if (!id || !UUID.test(id) || found.some((child) => child.id === id)) continue;
-      found.push({
+      if (!id || !UUID.test(id) || found.has(id)) continue;
+      found.set(id, {
         id,
         role: argText(call, "Role"),
         type: argText(call, "TypeName"),
@@ -346,18 +493,41 @@ export class SubagentReader {
         killedAt: null,
       });
     }
-    for (const child of found) {
+    for (const [name, member] of members) {
+      const child: Child = found.get(member.id) ?? { id: member.id, role: null, type: null, task: "", killedAt: null };
+      child.role ??= name;
+      child.type ??= "swarm";
+      child.isSwarm = true;
+      child.modelHint ??= member.model ?? undefined;
+      child.discoveredAt ??= member.discoveredAt;
+      const killedAt = killedWorkers.get(name);
+      if (killedAt !== undefined) child.killedAt = killedAt;
+      else if (member.killed) child.killedAt ??= "";
+      found.set(member.id, child);
+    }
+    for (const descriptor of descriptors) {
+      const child = found.get(descriptor.id);
+      if (!child) found.set(descriptor.id, descriptor);
+      else {
+        child.role ??= descriptor.role;
+        child.type ??= descriptor.type;
+        child.discoveredAt ??= descriptor.discoveredAt;
+        child.killedAt ??= descriptor.killedAt;
+      }
+    }
+    for (const child of found.values()) {
       if (killed.has(child.id)) child.killedAt = killed.get(child.id) ?? "";
+      if (child.isSwarm && child.role) child.killedAt = killedWorkers.get(child.role) ?? child.killedAt;
       const entry = listed.get(child.id);
       child.role ??= entry?.role ?? null;
       child.type ??= entry?.type ?? null;
     }
-    return found;
+    return [...found.values()];
   }
 
-  /** Messages a conversation received, by sender. */
-  private async reports(conversationId: string): Promise<Map<string, { at: string | null; content: string }>> {
-    const result = new Map<string, { at: string | null; content: string }>();
+  /** The latest inbox report by sender, with a swarm board post as a fallback. */
+  private async reports(conversationId: string, roster?: ReadonlyMap<string, SwarmMember>): Promise<Map<string, Report>> {
+    const result = new Map<string, Report>();
     const dir = inboxDir(conversationId);
     const names = await fs.readdir(dir).catch(() => [] as string[]);
     for (const name of names) {
@@ -378,6 +548,29 @@ export class SubagentReader {
         // Not a message file.
       }
     }
+    const members = roster ?? await swarmMembers(conversationId);
+    if (!members.size) return result;
+    const board = await fs.readFile(path.join(swarmDir(conversationId), "board.jsonl"), "utf8").catch(() => "");
+    const latest = new Map<string, Report & { seq: number }>();
+    for (const line of board.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const post = JSON.parse(line) as { agent?: unknown; text?: unknown; seq?: unknown; time?: unknown } | null;
+        if (!post || typeof post.agent !== "string" || typeof post.text !== "string" || typeof post.seq !== "number") continue;
+        const member = members.get(post.agent);
+        if (!member || result.has(member.id)) continue;
+        const previous = latest.get(member.id);
+        if (!previous || post.seq >= previous.seq) {
+          const rawTime = textField(post.time);
+          const timeMs = parseTime(rawTime);
+          const at = Number.isFinite(timeMs) ? new Date(timeMs).toISOString() : rawTime;
+          latest.set(member.id, { seq: post.seq, at, content: post.text });
+        }
+      } catch {
+        // The board can end with a line agy has not finished writing.
+      }
+    }
+    for (const [id, report] of latest) result.set(id, report);
     return result;
   }
 
@@ -385,7 +578,7 @@ export class SubagentReader {
     child: Child,
     parentId: string,
     depth: number,
-    reported: { at: string | null; content: string } | undefined,
+    reported: Report | undefined,
     parentClosed: boolean,
   ): Promise<SubagentSummary> {
     const log = await this.rows(child.id);
@@ -397,6 +590,8 @@ export class SubagentReader {
     let model: string | null = null;
     let lastCall: ToolCall | null = null;
     let lastInputTime = NaN;
+    let pendingCalls: ToolCall[] = [];
+    let waitDone = false;
     for (const row of rows) {
       tools += row.tool_calls?.length ?? 0;
       input += row.input_tokens ?? 0;
@@ -406,15 +601,24 @@ export class SubagentReader {
       if (row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT") {
         const at = parseTime(row.created_at);
         if (Number.isFinite(at)) lastInputTime = at;
+        waitDone = false;
+        pendingCalls = [];
       }
       const calls = row.tool_calls ?? [];
       if (calls.length) lastCall = calls[calls.length - 1]!;
+      if (row.type === "PLANNER_RESPONSE") {
+        pendingCalls = [...calls];
+        waitDone = false;
+      } else if (row.type === "GENERIC" && pendingCalls.shift()?.name === "swarm_wait") {
+        waitDone = row.status === "DONE";
+      }
+      if (UNFINISHED.has(row.status ?? "")) waitDone = false;
     }
     const last = rows[rows.length - 1];
     const dbStat = await fs
       .stat(path.join(REAL_CLI_DIR, "conversations", `${child.id}.db-wal`))
       .catch(() => fs.stat(path.join(REAL_CLI_DIR, "conversations", `${child.id}.db`)).catch(() => null));
-    const touched = Math.max(log?.mtimeMs ?? 0, dbStat?.mtimeMs ?? 0);
+    const touched = Math.max(log?.mtimeMs ?? 0, dbStat?.mtimeMs ?? 0) || child.discoveredAt || 0;
     const finalAnswer = last?.type === "PLANNER_RESPONSE" && last.status === "DONE" && !(last.tool_calls?.length);
     // A report only covers the latest turn if it was sent after (or alongside) the latest input to the subagent.
     const reportedMs = parseTime(reported?.at);
@@ -425,11 +629,11 @@ export class SubagentReader {
     const failed = Boolean(last && (last.type?.includes("ERROR") || (last.status === "ERROR" && last.type !== "GENERIC")));
     let state: SubagentState;
     let phase: "thinking" | "tool" | null = null;
-    if (child.killedAt !== null && !(finalAnswer && reportedCurrentTurn)) state = "stopped";
+    if (child.killedAt !== null && (child.isSwarm || !(finalAnswer && reportedCurrentTurn))) state = "stopped";
     else if (!last) state = parentClosed ? "stopped" : "running";
     else if (last.status === "CANCELED" || last.status === "INTERRUPTED") state = "stopped";
     else if (failed) state = "failed";
-    else if (finalAnswer) state = reportedCurrentTurn ? "done" : parentClosed ? "stopped" : "idle";
+    else if (finalAnswer || waitDone) state = reportedCurrentTurn ? "done" : parentClosed ? "stopped" : "idle";
     else {
       state = "running";
       phase = last.type === "PLANNER_RESPONSE" && last.tool_calls?.length && last.status === "DONE" ? "tool" : "thinking";
@@ -446,20 +650,23 @@ export class SubagentReader {
           ? `${lastCall.name}${describeCall(lastCall) ? ` · ${describeCall(lastCall)}` : ""}`
           : null;
     const updatedAt = last?.created_at ?? (touched ? new Date(touched).toISOString() : null);
+    // Swarm's first message can be a board notification; its task comes from the add call.
+    const task = child.isSwarm && child.task
+      ? child.task
+      : messageBody(rows.find((row) => row.type === "SYSTEM_MESSAGE")?.content ?? "") || child.task;
     return {
       id: child.id,
       parentId,
       depth,
       role: child.role,
       type: child.type,
-      // The child's own first message holds the whole task; the parent's call may be cut short.
-      task: oneLine(messageBody(rows.find((row) => row.type === "SYSTEM_MESSAGE")?.content ?? "") || child.task, 600),
+      task: oneLine(task, 600),
       state,
       phase,
       activity,
       steps: rows.length,
       tools,
-      model,
+      model: model ?? child.modelHint ?? null,
       inputTokens: input,
       outputTokens: output,
       cachedTokens: cached,
@@ -474,18 +681,22 @@ export class SubagentReader {
     depth: number,
     parentClosed: boolean,
     out: SubagentSummary[],
+    visited: Set<string>,
   ): Promise<void> {
     if (depth > MAX_DEPTH) return;
-    const children = await this.children(conversationId);
+    const members = await swarmMembers(conversationId);
+    const children = await this.children(conversationId, members);
     if (!children.length) return;
-    const inbox = await this.reports(conversationId);
+    const inbox = await this.reports(conversationId, members);
     for (const child of children) {
-      // Only a conversation whose first message came from this parent is its child.
+      const key = child.id.toLowerCase();
+      if (visited.has(key)) continue;
       const own = await this.rows(child.id);
       if (own && sentBy(own.rows, conversationId) === false) continue;
+      visited.add(key);
       const summary = await this.summarize(child, conversationId, depth, inbox.get(child.id), parentClosed);
       out.push(summary);
-      await this.collect(child.id, depth + 1, parentClosed || summary.state === "stopped", out);
+      await this.collect(child.id, depth + 1, parentClosed || summary.state === "stopped", out, visited);
     }
   }
 
@@ -495,7 +706,7 @@ export class SubagentReader {
     const info = await this.agents.conversationOf(paseo, agentId);
     const value: SubagentList = { conversationId: info?.conversationId ?? null, subagents: [] };
     if (info?.conversationId) {
-      await this.collect(info.conversationId, 1, info.closed, value.subagents);
+      await this.collect(info.conversationId, 1, info.closed, value.subagents, new Set([info.conversationId.toLowerCase()]));
     }
     this.listCache.set(agentId, { at: Date.now(), value });
     return value;

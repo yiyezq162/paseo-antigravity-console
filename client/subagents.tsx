@@ -80,7 +80,7 @@ function toolIcon(name: string): string {
   if (/grep|find|search_(code|files)/.test(name)) return "Search";
   if (/web|url|browser|fetch|search/.test(name)) return "Globe";
   if (name === "send_message") return "Send";
-  if (/subagent/.test(name)) return "Bot";
+  if (/subagent|swarm/.test(name)) return "Bot";
   if (/list_dir|directory/.test(name)) return "FolderOpen";
   return "Wrench";
 }
@@ -258,6 +258,9 @@ export function createSubagentViews(client: PluginClientContext) {
       return subagents.find((subagent) => {
         if (card.role && subagent.role && subagent.role !== card.role) return false;
         if (card.type && subagent.type && subagent.type !== card.type) return false;
+        if (card.type === "swarm" && card.role && subagent.role === card.role && subagent.type === "swarm") {
+          return true;
+        }
         if (!taskPrefix) return Boolean(card.role && subagent.role === card.role);
         const candidateTask = subagent.task.trim();
         return (
@@ -350,7 +353,7 @@ export function createSubagentViews(client: PluginClientContext) {
     const { t } = useTranslation(messages);
     const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
     const check = item.data;
-    const killed = check.action === "kill" || check.action === "kill_all";
+    const killed = check.action === "kill" || check.action === "kill_all" || check.action === "swarm:kill";
     const title =
       check.action === "kill_all"
         ? check.states.length > 0
@@ -360,7 +363,19 @@ export function createSubagentViews(client: PluginClientContext) {
           ? t("subagents.check.kill", { count: check.states.length })
           : check.action === "list"
             ? t("subagents.check.list")
-            : t("subagents.check.other", { action: check.action });
+            : check.action === "swarm:status"
+              ? t("subagents.check.swarmStatus")
+              : check.action === "swarm:kill"
+                ? t("subagents.check.swarmKill")
+                : check.action === "swarm:title"
+                  ? t("subagents.check.swarmTitle")
+                  : check.action === "swarm:model"
+                    ? t("subagents.check.swarmModel")
+                    : check.action === "swarm:models"
+                      ? t("subagents.check.swarmModels")
+                      : check.action.startsWith("swarm:")
+                        ? t("subagents.check.swarmOther", { action: check.action.slice(6) })
+                        : t("subagents.check.other", { action: check.action });
     const counts = new Map<string, number>();
     if (!killed) for (const entry of check.states) counts.set(entry.state, (counts.get(entry.state) ?? 0) + 1);
     const chips = [...counts].map(([state, count]) => {
@@ -374,10 +389,18 @@ export function createSubagentViews(client: PluginClientContext) {
           .filter(Boolean)
           .join(" · ")
       : "";
+    const detail = typeof check.detail === "string" ? check.detail.trim() : "";
+    const rowIcon = killed
+      ? "OctagonX"
+      : check.action === "swarm:title"
+        ? "PenLine"
+        : check.action === "swarm:model"
+          ? "Cpu"
+          : "ListChecks";
     return (
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={title}
+        accessibilityLabel={[title, names || detail].filter(Boolean).join(" · ")}
         onPress={() => open(agentId, workspaceId)}
         style={(pressState) => ({
           flexDirection: "row",
@@ -391,13 +414,17 @@ export function createSubagentViews(client: PluginClientContext) {
           backgroundColor: (pressState as { hovered?: boolean }).hovered ? tint(colors.foreground, 0.05) : "transparent",
         })}
       >
-        <Icon name={killed ? "OctagonX" : "ListChecks"} size={12} color={colors.foregroundMuted} />
+        <Icon name={rowIcon} size={12} color={colors.foregroundMuted} />
         <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
           {title}
         </Text>
         {names ? (
           <Text numberOfLines={1} style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>
             {names}
+          </Text>
+        ) : detail ? (
+          <Text numberOfLines={1} style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>
+            {detail}
           </Text>
         ) : null}
         {chips.map((chip) => (

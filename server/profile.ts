@@ -2,28 +2,45 @@ import type { Dirent, Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { OrchestratorChoice } from "../shared/contracts";
+import { clearProfileCredential, destroyProfileKeychain, ensureProfileKeychain, isMacKeychainSupported } from "./keychain";
 import {
   REAL_CLI_DIR,
   REAL_GEMINI,
   REAL_HOME,
+  REAL_LIBRARY,
   REAL_SETTINGS_FILE,
   RECOVERY_DIR,
   SHARED_CLI_DIRS,
   displayPath,
   profileCliDir,
   profileHome,
+  profileKeychainPath,
+  profileKeychainsDir,
+  profileLibraryDir,
+  profilePreferencesDir,
   profileRoot,
 } from "./paths";
 
 /**
  * A profile is a HOME directory that mirrors the real home with symlinks, so tools an agent runs
- * still find ~/.gitconfig, ~/.ssh, ~/Library and so on. Only `.gemini/antigravity-cli` is a real
- * directory of its own: agy keeps the profile's sign-in there. Its conversation folders link back to
- * the real ones, so every account sees the same conversations.
+ * still find ~/.gitconfig, ~/.ssh and other shared settings. The profile owns its agy data and
+ * macOS keychain preferences. Its conversation folders link back to the real ones.
  */
 
 /** File names that may hold a sign-in. Never mirrored from the real ~/.gemini root. */
 export const CREDENTIAL_NAME = /(auth|token|cred|oauth|keyring|secret|account)/i;
+
+function isSecurityPlistName(name: string): boolean {
+  return name.startsWith("com.apple.security.plist");
+}
+
+async function removeSecurityPlists(preferences: string, linksOnly: boolean): Promise<void> {
+  for (const entry of await readDirSafe(preferences)) {
+    if (isSecurityPlistName(entry.name) && (entry.isSymbolicLink() || (!linksOnly && entry.isFile()))) {
+      await fs.unlink(path.join(preferences, entry.name));
+    }
+  }
+}
 
 const locks = new Map<string, Promise<unknown>>();
 let settingsSeq = 0;
@@ -109,9 +126,10 @@ async function mirror(
 
 async function syncProfile(accountId: string, orchestratorOverride?: OrchestratorChoice | null): Promise<string> {
   const home = profileHome(accountId);
+  const macKeychain = isMacKeychainSupported();
   await ensureRealDir(profileRoot(accountId));
   await ensureRealDir(home);
-  await mirror(REAL_HOME, home, (name) => name === ".gemini");
+  await mirror(REAL_HOME, home, (name) => name === ".gemini" || (macKeychain && name === "Library"));
 
   const gemini = path.join(home, ".gemini");
   await ensureRealDir(gemini);
@@ -129,6 +147,17 @@ async function syncProfile(accountId: string, orchestratorOverride?: Orchestrato
     await ensureLink(path.join(cli, name), target);
   }
   await syncSettings(cli, orchestratorOverride);
+  if (macKeychain) {
+    const library = profileLibraryDir(accountId);
+    const preferences = profilePreferencesDir(accountId);
+    await ensureRealDir(library);
+    await mirror(REAL_LIBRARY, library, (name) => name === "Keychains" || name === "Preferences");
+    await ensureRealDir(profileKeychainsDir(accountId));
+    await ensureRealDir(preferences);
+    await removeSecurityPlists(preferences, true);
+    await mirror(path.join(REAL_LIBRARY, "Preferences"), preferences, isSecurityPlistName);
+    await ensureProfileKeychain(home, profileKeychainPath(accountId));
+  }
   return home;
 }
 
@@ -236,15 +265,17 @@ async function holdsData(full: string, entry: Dirent): Promise<boolean> {
 export async function savedFiles(accountId: string): Promise<string[]> {
   const home = profileHome(accountId);
   const found: string[] = [];
-  const collect = async (dir: string, skip: string) => {
+  const collect = async (dir: string, skip: (name: string) => boolean) => {
     for (const entry of await realEntries(accountId, dir)) {
-      if (entry.isSymbolicLink() || entry.name === skip) continue;
+      if (entry.isSymbolicLink() || skip(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (await holdsData(full, entry)) found.push(path.relative(home, full));
     }
   };
-  await collect(home, ".gemini");
-  await collect(path.join(home, ".gemini"), "antigravity-cli");
+  await collect(home, (name) => name === ".gemini" || name === "Library");
+  await collect(path.join(home, ".gemini"), (name) => name === "antigravity-cli");
+  await collect(profileLibraryDir(accountId), (name) => name === "Keychains" || name === "Preferences");
+  await collect(profilePreferencesDir(accountId), isSecurityPlistName);
   return found.sort((a, b) => a.localeCompare(b));
 }
 
@@ -461,6 +492,22 @@ export function removeProfile(accountId: string, label: string): Promise<Preserv
     const movedSoFar = () => (folder ? ` Files moved so far are in ${displayPath(folder)}.` : "");
     // A running agent can still write while this runs: whatever appears is moved on the next pass.
     for (let pass = 1; pass <= 3; pass++) {
+      if (pass === 1 && isMacKeychainSupported()) {
+        const keychain = profileKeychainPath(accountId);
+        const keychains = profileKeychainsDir(accountId);
+        const preferences = profilePreferencesDir(accountId);
+        if ((await profileEntry(accountId, keychain))?.isFile()) {
+          await ensureRealDir(preferences);
+          await removeSecurityPlists(preferences, true);
+          await destroyProfileKeychain(home, keychain);
+        }
+        if ((await profileEntry(accountId, keychains))?.isDirectory()) {
+          await fs.rm(keychains, { recursive: true, force: true });
+        }
+        if ((await profileEntry(accountId, preferences))?.isDirectory()) {
+          await removeSecurityPlists(preferences, false);
+        }
+      }
       for (const item of await savedFiles(accountId)) {
         const source = path.join(home, item);
         // Listed behind real folders a moment ago; skip it if a folder above it became a link since.
@@ -560,15 +607,24 @@ export function deleteSignIn(accountId: string, recorded: readonly string[]): Pr
   return withLock(accountId, async () => {
     const home = profileHome(accountId);
     const cli = profileCliDir(accountId);
+    if (isMacKeychainSupported() && (await profileEntry(accountId, profileKeychainsDir(accountId)))?.isDirectory()) {
+      const keychain = profileKeychainPath(accountId);
+      const preferences = profilePreferencesDir(accountId);
+      await ensureRealDir(preferences);
+      await removeSecurityPlists(preferences, true);
+      await clearProfileCredential(home, keychain);
+    }
     if (!(await profileEntry(accountId, cli))?.isDirectory()) return [];
+    const cache = path.join(cli, "cache", "acp-auth-state.json");
     const targets = new Set<string>();
     for (const relative of recorded) {
       const full = path.resolve(home, relative);
       if (full.startsWith(cli + path.sep)) targets.add(full);
     }
-    if (targets.size === 0) {
+    if (targets.size === 0 || isMacKeychainSupported()) {
       for (const file of await scanCredentialFiles(cli, { since: 0, maxDepth: 2 })) targets.add(file);
     }
+    targets.add(cache);
     const removed: string[] = [];
     for (const file of targets) {
       // lstat: a link is not a file here.

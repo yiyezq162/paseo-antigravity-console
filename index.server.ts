@@ -34,7 +34,7 @@ import {
 import { AccountService } from "./server/accounts";
 import { ContextReader } from "./server/context";
 import { FallbackController } from "./server/fallback";
-import { PendingSwitches, migrateAccountAgents, registerHooks, switchAgentAccount } from "./server/hooks";
+import { PendingSwitches, migrateAccountAgents, registerHooks, switchAgentAccount, verifyActiveAgentIsolation } from "./server/hooks";
 import { OrchestratorSettings } from "./server/orchestrator";
 import { PricingStore } from "./server/pricing";
 import { UsageStatsReader } from "./server/stats";
@@ -43,6 +43,7 @@ import { createUsageSource } from "./server/usage";
 
 export default function contribute(server: PluginServerContext) {
   const service = new AccountService();
+  const activeAccounts = new Map<string, string>();
   const pending = new PendingSwitches();
   const context = new ContextReader();
   const stats = new UsageStatsReader();
@@ -68,7 +69,14 @@ export default function contribute(server: PluginServerContext) {
       .catch(() => undefined);
   }, 3 * 60_000);
   const sweepTimer = setInterval(() => {
-    void ready.then(() => service.refreshAll()).catch(() => undefined);
+    void ready
+      .then(async () => {
+        await verifyActiveAgentIsolation(service, activeAccounts).catch((error: unknown) => {
+          console.error("antigravity-accounts: periodic keychain isolation check failed", error);
+        });
+        await service.refreshAll();
+      })
+      .catch(() => undefined);
   }, 15 * 60_000);
 
   const fallback = new FallbackController(service, pending, orchestrator);
@@ -78,7 +86,7 @@ export default function contribute(server: PluginServerContext) {
       context.forget(agentId);
       subagents.forget(agentId);
     },
-  });
+  }, activeAccounts);
   removers.push(fallback.register(server));
   removers.push(...orchestrator.register(server));
   server.registerUsageSource(createUsageSource(service));

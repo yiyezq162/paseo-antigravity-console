@@ -203,12 +203,23 @@ export interface HookObservers {
   onAgentArchived?: (agentId: string) => void;
 }
 
+export function verifyActiveAgentIsolation(service: AccountService, activeAccounts: ReadonlyMap<string, string>): Promise<void> {
+  const accounts = new Set(activeAccounts.values());
+  const hasActiveSystemAgent = accounts.delete(SYSTEM_ACCOUNT_ID);
+  return service.verifyRuntimeIsolation([...accounts], { hasActiveSystemAgent });
+}
+
+function hasActiveProfileAgent(activeAccounts: ReadonlyMap<string, string>): boolean {
+  return [...activeAccounts.values()].some((id) => id !== SYSTEM_ACCOUNT_ID);
+}
+
 export function registerHooks(
   server: PluginServerContext,
   service: AccountService,
   pending: PendingSwitches,
   fallback?: OpenFallback,
   observers?: HookObservers,
+  activeAccounts = new Map<string, string>(),
 ): Array<() => void> {
   const removers: Array<() => void> = [];
 
@@ -288,11 +299,30 @@ export function registerHooks(
           }
         }
       }
-      if (accountId !== SYSTEM_ACCOUNT_ID) await service.ensureAccountProfile(accountId);
+      if (accountId !== SYSTEM_ACCOUNT_ID) {
+        if (hasActiveProfileAgent(activeAccounts)) {
+          await verifyActiveAgentIsolation(service, activeAccounts);
+        } else {
+          await service.keychainGuard.captureBaseline(true);
+        }
+        await service.ensureAccountProfile(accountId);
+      }
+      if (request.purpose !== "history") activeAccounts.set(request.agentId, accountId);
       return {
         ...request,
         env: { ...request.env, ...sessionEnv(accountId, request.env) },
       };
+    }),
+  );
+
+  removers.push(
+    server.addHook("agent.turn.before", async ({ agent }) => {
+      if (isAntigravityProvider(agent.provider) && !activeAccounts.has(agent.id)) {
+        activeAccounts.set(agent.id, accountIdFromMetadata(agent.metadata));
+      }
+    }),
+    server.addHook("agent.close.after", async ({ agent }) => {
+      activeAccounts.delete(agent.id);
     }),
   );
 
@@ -302,7 +332,15 @@ export function registerHooks(
     server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
       if (!isAntigravityProvider(agent.provider)) return;
       await service.init();
-      const accountId = accountIdFromMetadata(agent.metadata);
+      const accountId = activeAccounts.get(agent.id) ?? accountIdFromMetadata(agent.metadata);
+      if (accountId !== SYSTEM_ACCOUNT_ID) {
+        const hasActiveSystemAgent = [...activeAccounts.values()].includes(SYSTEM_ACCOUNT_ID);
+        await service.verifyRuntimeIsolation([accountId], { hasActiveSystemAgent }).catch((error: unknown) => {
+          console.error("antigravity-accounts: runtime keychain isolation check failed", error);
+        });
+      } else if (!hasActiveProfileAgent(activeAccounts)) {
+        await service.keychainGuard.captureBaseline(true).catch(() => undefined);
+      }
       if (observers?.onConversationAccount) {
         void paseo.agents
           .ref(agent.id)
@@ -348,10 +386,12 @@ export function registerHooks(
 
   removers.push(
     server.addHook("agent.archive.after", async ({ agent }) => {
+      activeAccounts.delete(agent.id);
       pending.delete(agent.id);
       observers?.onAgentArchived?.(agent.id);
     }),
   );
 
+  removers.push(() => activeAccounts.clear());
   return removers;
 }

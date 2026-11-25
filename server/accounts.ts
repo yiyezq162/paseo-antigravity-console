@@ -10,8 +10,16 @@ import {
   type QuotaGroup,
   type SavedFiles,
 } from "../shared/contracts";
-import { agyVersion, probeAccount, readAccountEmail, readPlan, type AccountPlan } from "./agy";
-import { dataDir, displayPath, profileHome, resolveAgy } from "./paths";
+import { agyVersion, probeAccount, readAccountEmail, readPlan, type AccountPlan, type ProbeResult } from "./agy";
+import {
+  SystemKeychainGuard,
+  hasProfileCredential,
+  isMacKeychainSupported,
+  snapshotSystemKeychain,
+  verifyProfileIsolation,
+  type SystemKeychainSnapshot,
+} from "./keychain";
+import { dataDir, displayPath, profileHome, profileKeychainPath, resolveAgy } from "./paths";
 import {
   deleteSignIn,
   ensureProfile,
@@ -21,7 +29,7 @@ import {
   savedFiles,
   scanAfterSignIn,
 } from "./profile";
-import { SignInManager } from "./signin";
+import { RETRYABLE_INPUT_PREFIX, SignInManager } from "./signin";
 import { AccountStore, orderedAccountIds, type StoredAccount } from "./store";
 
 const statusFile = () => path.join(dataDir(), "status.json");
@@ -60,6 +68,10 @@ export interface StatusUpdateEvent {
 export class AccountService {
   readonly store = new AccountStore();
   readonly signIns = new SignInManager();
+  readonly keychainGuard = new SystemKeychainGuard();
+  private readonly signInBackups = new Map<string, SystemKeychainSnapshot>();
+  private readonly verifiedProfiles = new Set<string>();
+  private keychainOperation: Promise<unknown> = Promise.resolve();
   private readonly runtime = new Map<string, RuntimeStatus>();
   private readonly probing = new Map<string, { epoch: number; task: Promise<void> }>();
   private readonly epochs = new Map<string, number>();
@@ -90,6 +102,7 @@ export class AccountService {
       } catch {
         // No cache yet.
       }
+      await this.keychainGuard.captureBaseline().catch(() => undefined);
     })();
     return this.initialized;
   }
@@ -211,12 +224,108 @@ export class AccountService {
     return this.store.get(accountId)?.label ?? accountId;
   }
 
+  private serializeKeychainOperation<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.keychainOperation.then(task);
+    this.keychainOperation = next.catch(() => undefined);
+    return next;
+  }
+
+  private async markUnsafe(accountIds: readonly string[], detail: string): Promise<void> {
+    const affected = [...new Set(accountIds)].filter((id) => {
+      const account = this.store.get(id);
+      return account && account.unsafeDetail !== detail;
+    });
+    if (!affected.length) return;
+    for (const id of affected) {
+      this.bumpEpoch(id);
+      this.verifiedProfiles.delete(id);
+      this.cancelAccountSignIns(id);
+      this.runtime.set(id, {
+        ...(this.runtime.get(id) ?? UNKNOWN),
+        status: "error",
+        statusDetail: detail,
+        quota: null,
+      });
+    }
+    await this.store.update((data) => {
+      for (const account of data.accounts) {
+        if (affected.includes(account.id)) account.unsafeDetail = detail;
+      }
+    });
+    this.changed();
+  }
+
+  private async assertSystemKeychain(
+    accountIds: readonly string[],
+    options: { before?: SystemKeychainSnapshot | null; allowSystemTokenRefresh?: boolean },
+  ): Promise<void> {
+    const check = await this.keychainGuard.checkAndRecover(options).catch(async (error: unknown) => {
+      await this.markUnsafe(accountIds, "Could not verify the system keychain after running this account.");
+      throw error;
+    });
+    if (check.tampered) {
+      const detail = check.detail ?? "The system keychain changed.";
+      await this.markUnsafe(accountIds, detail);
+      throw new Error(detail);
+    }
+  }
+
+  private protectSystemKeychain<T>(
+    accountIds: readonly string[],
+    task: (before: SystemKeychainSnapshot | null) => Promise<T>,
+    options?: { before?: SystemKeychainSnapshot; allowSystemTokenRefresh?: boolean },
+  ): Promise<T> {
+    if (!isMacKeychainSupported()) return task(null);
+    return this.serializeKeychainOperation(async () => {
+      const before = options?.before ?? await snapshotSystemKeychain();
+      try {
+        return await task(before);
+      } finally {
+        await this.assertSystemKeychain(accountIds, { before, allowSystemTokenRefresh: options?.allowSystemTokenRefresh });
+      }
+    });
+  }
+
+  async verifyRuntimeIsolation(
+    accountIds: readonly string[],
+    { hasActiveSystemAgent }: { hasActiveSystemAgent: boolean },
+  ): Promise<void> {
+    this.pruneSignInBackups();
+    if (!isMacKeychainSupported() || !accountIds.length) return;
+    await this.serializeKeychainOperation(() => this.assertSystemKeychain(accountIds, {
+      allowSystemTokenRefresh: hasActiveSystemAgent,
+    }));
+  }
+
+  private async prepareProfile(
+    accountId: string,
+    orchestrator: OrchestratorChoice | null,
+    verify = false,
+  ): Promise<string> {
+    try {
+      const home = await ensureProfile(accountId, orchestrator);
+      if (verify || !this.verifiedProfiles.has(accountId)) {
+        const isolation = await verifyProfileIsolation(accountId, home, profileKeychainPath(accountId));
+        if (!isolation.ok) throw new Error(isolation.reason);
+        this.verifiedProfiles.add(accountId);
+      }
+      return home;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "Unknown profile setup error.";
+      const detail = `Antigravity account isolation could not be verified: ${reason}`;
+      await this.markUnsafe([accountId], detail);
+      throw new Error(detail);
+    }
+  }
+
   /** Ensures a profile account's HOME and settings.json (with any per-account Orchestrator override). */
   async ensureAccountProfile(accountId: string): Promise<string | null> {
     if (accountId === SYSTEM_ACCOUNT_ID) return null;
-    const account = this.store.get(accountId);
-    if (!account) return null;
-    return ensureProfile(accountId, account.orchestrator);
+    return this.protectSystemKeychain([accountId], () => {
+      const account = this.requireProfileAccount(accountId);
+      if (account.unsafeDetail) throw new Error(account.unsafeDetail);
+      return this.prepareProfile(accountId, account.orchestrator);
+    });
   }
 
   /** Re-syncs settings.json into every existing profile (e.g. after global Orchestrator settings change). */
@@ -224,7 +333,7 @@ export class AccountService {
     const accounts = this.store.snapshot().accounts;
     await Promise.all(
       accounts.map((account) =>
-        ensureProfile(account.id, account.orchestrator).catch((error: unknown) => {
+        this.ensureAccountProfile(account.id).catch((error: unknown) => {
           console.error(`antigravity-accounts: could not sync settings for ${account.id}`, error);
         }),
       ),
@@ -232,61 +341,56 @@ export class AccountService {
   }
 
   /** Re-checks sign-in and quota for one account. Concurrent calls of the same epoch share one probe. */
-  refreshOne(accountId: string, options?: { forcePlan?: boolean }): Promise<void> {
+  refreshOne(accountId: string, options?: { forcePlan?: boolean; verifySignIn?: boolean }): Promise<void> {
     const epoch = this.epochOf(accountId);
     const running = this.probing.get(accountId);
     if (running && running.epoch === epoch && !options?.forcePlan) return running.task;
     const task = (async () => {
       if (!this.exists(accountId)) return;
-      const agy = await this.agy();
       const checkedAt = new Date().toISOString();
       const previous = this.runtime.get(accountId) ?? UNKNOWN;
-      if (!agy) {
-        if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
-        this.runtime.set(accountId, {
-          ...previous,
-          status: "error",
-          statusDetail: "agy was not found on this host",
-          checkedAt,
-          quota: null,
-        });
-        return;
-      }
-      if (accountId !== SYSTEM_ACCOUNT_ID) {
-        if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
-        await this.ensureAccountProfile(accountId);
-      }
-      const result = await probeAccount(agy, accountId);
-      if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
-      const email = result.kind === "signed-in" ? await readAccountEmail(accountId) : null;
-      const knownEmail =
-        accountId === SYSTEM_ACCOUNT_ID ? this.store.snapshot().systemEmail : (this.store.get(accountId)?.email ?? null);
-      let { plan, planCheckedAt } = previous;
-      if (result.kind === "signed-out") {
-        plan = null;
-        planCheckedAt = null;
-      } else if (result.kind === "signed-in") {
-        // Another Google account signed in here: the old plan no longer applies.
-        const otherAccount = email !== null && knownEmail !== null && email !== knownEmail;
-        const age = planCheckedAt ? Date.now() - Date.parse(planCheckedAt) : Infinity;
-        const shouldCheckPlan =
-          otherAccount ||
-          (options?.forcePlan && !plan) ||
-          age > (plan ? PLAN_MAX_AGE_MS : PLAN_RETRY_MS);
-        if (shouldCheckPlan) {
-          const read = await readPlan(agy, accountId).catch(() => null);
-          if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
-          if (read) {
-            plan = read;
-            planCheckedAt = new Date().toISOString();
-          } else {
-            plan = otherAccount ? null : plan;
-            // When the user explicitly refreshed and plan is still missing, do not lock out another manual retry.
-            planCheckedAt = options?.forcePlan && !plan ? null : new Date().toISOString();
+      const system = accountId === SYSTEM_ACCOUNT_ID;
+      const observed = await this.protectSystemKeychain(system ? [] : [accountId], async (before) => {
+        if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return null;
+        const account = this.store.get(accountId);
+        if (account) {
+          if (account.unsafeDetail && !options?.verifySignIn) return null;
+          await this.prepareProfile(accountId, account.orchestrator);
+          if (before) await this.assertSystemKeychain([accountId], { before });
+        }
+        const missingCredential = !system && isMacKeychainSupported() && !(await this.hasSignInFile(accountId));
+        const agy = missingCredential ? null : await this.agy();
+        if (this.epochOf(accountId) !== epoch) return null;
+        let result: ProbeResult;
+        if (missingCredential) result = { kind: "signed-out", detail: "Not signed in" };
+        else if (agy) result = await probeAccount(agy, accountId);
+        else result = { kind: "error", detail: "agy was not found on this host" };
+        if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return null;
+        const email = result.kind !== "signed-out" ? await readAccountEmail(accountId) : null;
+        const knownEmail = system ? this.store.snapshot().systemEmail : (account?.email ?? null);
+        let { plan, planCheckedAt } = previous;
+        if (result.kind === "signed-out") {
+          plan = null;
+          planCheckedAt = null;
+        } else if (result.kind === "signed-in" && agy) {
+          const otherAccount = email !== null && knownEmail !== null && email !== knownEmail;
+          const age = planCheckedAt ? Date.now() - Date.parse(planCheckedAt) : Infinity;
+          if (otherAccount || (options?.forcePlan && !plan) || age > (plan ? PLAN_MAX_AGE_MS : PLAN_RETRY_MS)) {
+            if (this.epochOf(accountId) !== epoch) return null;
+            const read = await readPlan(agy, accountId).catch(() => null);
+            if (read) {
+              plan = read;
+              planCheckedAt = new Date().toISOString();
+            } else {
+              plan = otherAccount ? null : plan;
+              planCheckedAt = options?.forcePlan && !plan ? null : new Date().toISOString();
+            }
           }
         }
-      }
-      if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
+        return { result, email, knownEmail, plan, planCheckedAt };
+      }, { allowSystemTokenRefresh: system });
+      if (!observed || !this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
+      const { result, email, knownEmail, plan, planCheckedAt } = observed;
       const nextStatus: RuntimeStatus = {
         status: result.kind,
         statusDetail: result.kind === "signed-in" ? null : result.detail,
@@ -296,7 +400,7 @@ export class AccountService {
         planCheckedAt,
       };
       this.runtime.set(accountId, nextStatus);
-      if (result.kind === "signed-in" && email && email !== knownEmail) {
+      if (result.kind !== "signed-out" && email && email !== knownEmail) {
         await this.store.update((data) => {
           if (accountId === SYSTEM_ACCOUNT_ID) data.systemEmail = email;
           else {
@@ -433,6 +537,9 @@ export class AccountService {
 
   /** Whether the sign-in file agy wrote for a profile account is still there (true when none was recorded). */
   async hasSignInFile(accountId: string): Promise<boolean> {
+    if (accountId !== SYSTEM_ACCOUNT_ID && isMacKeychainSupported()) {
+      return hasProfileCredential(profileHome(accountId), profileKeychainPath(accountId));
+    }
     const account = this.store.get(accountId);
     const recorded = account?.credentialFiles.find((file) => /oauth-token|token\.json|auth/i.test(file));
     if (!recorded) return true;
@@ -449,6 +556,13 @@ export class AccountService {
 
   async create(label: string): Promise<AccountSummary> {
     const id = this.store.newAccountId();
+    try {
+      await this.protectSystemKeychain([id], () => this.prepareProfile(id, null, true));
+    } catch (error) {
+      this.verifiedProfiles.delete(id);
+      await this.protectSystemKeychain([id], () => removeProfile(id, label));
+      throw error;
+    }
     await this.store.update((data) => {
       data.accounts.push({
         id,
@@ -464,7 +578,6 @@ export class AccountService {
       if (!order.includes(id)) order.push(id);
       data.order = order;
     });
-    await this.ensureAccountProfile(id);
     this.runtime.set(id, { ...UNKNOWN, status: "signed-out", statusDetail: "Not signed in yet" });
     this.changed();
     const created = (await this.state()).accounts.find((account) => account.id === id);
@@ -560,8 +673,12 @@ export class AccountService {
     const account = this.requireProfileAccount(accountId);
     this.bumpEpoch(accountId);
     this.probing.delete(accountId);
-    this.signIns.cancelForAccount(accountId);
-    const preserved = await removeProfile(accountId, account.label);
+    this.verifiedProfiles.delete(accountId);
+    this.cancelAccountSignIns(accountId);
+    const preserved = await this.protectSystemKeychain([accountId], () => {
+      this.cancelAccountSignIns(accountId);
+      return removeProfile(accountId, account.label);
+    });
     await this.store.update((data) => {
       data.accounts = data.accounts.filter((entry) => entry.id !== accountId);
       data.order = data.order.filter((id) => id !== accountId);
@@ -576,7 +693,12 @@ export class AccountService {
     const account = this.requireProfileAccount(accountId);
     this.bumpEpoch(accountId);
     this.probing.delete(accountId);
-    await deleteSignIn(accountId, account.credentialFiles);
+    this.verifiedProfiles.delete(accountId);
+    this.cancelAccountSignIns(accountId);
+    await this.protectSystemKeychain([accountId], () => {
+      this.cancelAccountSignIns(accountId);
+      return deleteSignIn(accountId, account.credentialFiles);
+    });
     await this.store.update((data) => {
       const entry = data.accounts.find((candidate) => candidate.id === accountId);
       if (entry) {
@@ -593,73 +715,127 @@ export class AccountService {
 
   async startSignIn(accountId: string): Promise<{ loginId: string; url: string; expiresAt: string }> {
     this.requireProfileAccount(accountId);
+    const epoch = this.epochOf(accountId);
     const agy = await this.requireAgy();
-    await this.ensureAccountProfile(accountId);
-    return this.signIns.start(agy, accountId);
+    return this.protectSystemKeychain([accountId], async (before) => {
+      const account = this.requireProfileAccount(accountId);
+      await this.prepareProfile(accountId, account.orchestrator, true);
+      if (before) await this.assertSystemKeychain([accountId], { before });
+      this.cancelAccountSignIns(accountId);
+      const session = await this.signIns.start(agy, accountId);
+      if (this.epochOf(accountId) !== epoch) {
+        this.signIns.cancel(session.loginId);
+        throw new Error("This sign-in was superseded.");
+      }
+      if (before) this.signInBackups.set(session.loginId, before);
+      return session;
+    });
   }
 
   /** Completes a sign-in, verifies it, and checks that it stayed inside the profile. */
   async submitSignIn(loginId: string, code: string): Promise<void> {
     const accountId = this.signIns.accountOf(loginId);
     if (!accountId) throw new Error("This sign-in expired or was cancelled. Start again.");
-    const systemEmailBefore = this.store.snapshot().systemEmail;
-    const outcome = await this.signIns.submit(loginId, code);
-    const scan = await scanAfterSignIn(accountId, outcome.submittedAt);
-    this.bumpEpoch(accountId);
-    this.probing.delete(accountId);
-    await this.refreshOne(accountId, { forcePlan: true });
-    const status = this.runtime.get(accountId);
-    let unsafeDetail: string | null = null;
-    if (scan.leaked.length > 0) {
-      unsafeDetail =
-        `agy stored this sign-in outside the account's profile (${scan.leaked.join(", ")}). ` +
-        "The plugin will not launch this account so it cannot overwrite the system sign-in.";
-      console.error(`antigravity-accounts: sign-in for ${accountId} wrote ${scan.leaked.join(", ")}`);
-    }
-    await this.store.update((data) => {
-      const entry = data.accounts.find((candidate) => candidate.id === accountId);
-      if (!entry) return;
-      if (scan.own.length > 0) entry.credentialFiles = scan.own;
-      entry.unsafeDetail = unsafeDetail;
-    });
-    // A sign-in that changed the system account's identity means the keyring was written.
-    if (status?.status === "signed-in" && systemEmailBefore) {
-      await this.refreshOne(SYSTEM_ACCOUNT_ID);
-      const systemEmailAfter = this.store.snapshot().systemEmail;
-      const accountEmail = this.store.get(accountId)?.email ?? null;
-      if (
-        accountEmail &&
-        systemEmailAfter &&
-        systemEmailAfter !== systemEmailBefore &&
-        systemEmailAfter === accountEmail
-      ) {
-        await this.store.update((data) => {
-          const entry = data.accounts.find((candidate) => candidate.id === accountId);
-          if (entry) {
-            entry.unsafeDetail =
-              "This sign-in replaced the system sign-in as well. Sign in to the system account again with agy, then remove this account.";
-          }
-        });
+    const startingEpoch = this.epochOf(accountId);
+    const systemEmailBefore = this.store.snapshot().systemEmail ?? await readAccountEmail(SYSTEM_ACCOUNT_ID);
+    const before = this.signInBackups.get(loginId);
+    const submittedAt = Date.now() - 5000;
+    const outcome = await this.protectSystemKeychain([accountId], async () => {
+      try {
+        return await this.signIns.submit(loginId, code);
+      } catch (error) {
+        if (!(error instanceof Error && error.message.startsWith(RETRYABLE_INPUT_PREFIX))) {
+          await this.checkSignInFiles(accountId, submittedAt, systemEmailBefore);
+        }
+        throw error;
+      } finally {
+        if (!this.signIns.accountOf(loginId)) this.signInBackups.delete(loginId);
       }
+    }, { before });
+    if (this.epochOf(accountId) !== startingEpoch) throw new Error("This sign-in was superseded.");
+    await this.checkSignInFiles(accountId, outcome.submittedAt, systemEmailBefore);
+    const epoch = this.bumpEpoch(accountId);
+    this.probing.delete(accountId);
+    await this.refreshOne(accountId, { forcePlan: true, verifySignIn: true });
+    await this.checkSignInEmail(accountId, systemEmailBefore);
+    if (this.epochOf(accountId) !== epoch) {
+      throw new Error(this.store.get(accountId)?.unsafeDetail ?? "This sign-in was superseded.");
     }
-    this.changed();
+    const status = this.runtime.get(accountId);
     if (status?.status !== "signed-in") {
       const detail = status?.statusDetail ?? "agy did not confirm the sign-in";
+      if (status?.status === "error" && (!isMacKeychainSupported() || await this.hasSignInFile(accountId))) {
+        throw new Error(`Signed in, but Antigravity rejected this account: ${detail}`);
+      }
       throw new Error(
         outcome.exitedCleanly
           ? `agy accepted the code but the account still is not signed in: ${detail}`
           : `agy did not finish the sign-in: ${detail}`,
       );
     }
+    if (isMacKeychainSupported() && !(await this.hasSignInFile(accountId))) {
+      const detail = "agy reported a sign-in but the profile keychain contains no Antigravity credential.";
+      await this.markUnsafe([accountId], detail);
+      throw new Error(detail);
+    }
+    await this.store.update((data) => {
+      const entry = data.accounts.find((candidate) => candidate.id === accountId);
+      if (entry && this.epochOf(accountId) === epoch) entry.unsafeDetail = null;
+    });
+    this.changed();
+  }
+
+  private async checkSignInFiles(accountId: string, since: number, systemEmailBefore: string | null): Promise<void> {
+    const scan = await scanAfterSignIn(accountId, since);
+    if (scan.own.length) {
+      await this.store.update((data) => {
+        const entry = data.accounts.find((candidate) => candidate.id === accountId);
+        if (entry) entry.credentialFiles = scan.own;
+      });
+    }
+    if (scan.leaked.length) {
+      const detail = `agy stored this sign-in outside the account's profile (${scan.leaked.map(displayPath).join(", ")}).`;
+      await this.markUnsafe([accountId], detail);
+      throw new Error(detail);
+    }
+    await this.checkSignInEmail(accountId, systemEmailBefore);
+  }
+
+  private async checkSignInEmail(accountId: string, before: string | null): Promise<void> {
+    if (!before) return;
+    const [systemEmail, profileEmail] = await Promise.all([
+      readAccountEmail(SYSTEM_ACCOUNT_ID),
+      readAccountEmail(accountId),
+    ]);
+    const systemAfter = systemEmail ?? this.store.snapshot().systemEmail;
+    const accountEmail = profileEmail ?? this.store.get(accountId)?.email;
+    if (systemAfter && systemAfter !== before && systemAfter === accountEmail) {
+      const detail = "This sign-in replaced the system sign-in. Sign in to the system account again with agy.";
+      await this.markUnsafe([accountId], detail);
+      throw new Error(detail);
+    }
+  }
+
+  private cancelAccountSignIns(accountId: string): void {
+    this.signIns.cancelForAccount(accountId);
+    this.pruneSignInBackups();
+  }
+
+  private pruneSignInBackups(): void {
+    for (const loginId of this.signInBackups.keys()) {
+      if (!this.signIns.accountOf(loginId)) this.signInBackups.delete(loginId);
+    }
   }
 
   cancelSignIn(loginId: string): void {
     this.signIns.cancel(loginId);
+    this.signInBackups.delete(loginId);
   }
 
   dispose(): void {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.signIns.cancelAll();
+    this.signInBackups.clear();
     this.listeners.clear();
     this.statusListeners.clear();
   }

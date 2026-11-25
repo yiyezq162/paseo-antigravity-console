@@ -4,14 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { SYSTEM_ACCOUNT_ID, type QuotaGroup } from "../shared/contracts";
-import { REAL_CLI_DIR, profileCliDir, profileHome } from "./paths";
+import { isMacKeychainSupported } from "./keychain";
+import { REAL_CLI_DIR, REAL_HOME, profileCliDir, profileHome } from "./paths";
 
-/** agy 1.5 keeps Google sign-ins in one OS keyring entry unless it believes it runs over SSH. */
-export const FAKE_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
+const HEADLESS_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
+/** SSH marker used by the non-macOS file credential fallback. */
+export const FAKE_SSH_CONNECTION = HEADLESS_SSH_CONNECTION;
 
 /**
- * Environment added to an agent session on a profile account. HOME moves agy's data directory and
- * hides the keyring sign-in; SSH_CONNECTION makes agy store its own sign-in in a file inside HOME.
+ * HOME moves agy's data directory and macOS keychain preferences. On other platforms, the
+ * SSH_CONNECTION fallback makes agy keep the sign-in in a file inside HOME.
  * ANTIGRAVITY_HOME is ignored by agy, but Paseo's built-in usage source reads it to show the quota
  * of the account the agent runs on.
  */
@@ -19,8 +21,8 @@ export function sessionEnv(accountId: string, current: Readonly<Record<string, s
   if (accountId === SYSTEM_ACCOUNT_ID) return {};
   return {
     HOME: profileHome(accountId),
-    SSH_CONNECTION: current.SSH_CONNECTION || FAKE_SSH_CONNECTION,
     ANTIGRAVITY_HOME: profileCliDir(accountId),
+    ...(isMacKeychainSupported() ? {} : { SSH_CONNECTION: current.SSH_CONNECTION || FAKE_SSH_CONNECTION }),
   };
 }
 
@@ -30,14 +32,16 @@ export function commandEnv(accountId: string): NodeJS.ProcessEnv {
   const base: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) if (value !== undefined) base[key] = value;
   Object.assign(env, sessionEnv(accountId, base));
-  // Never let a probe or sign-in open a browser on the daemon host or update the CLI.
+  // On macOS agy uses /usr/bin/open even with BROWSER set. Remote mode makes it
+  // print the OAuth URL and wait for a pasted code, keeping plugin calls headless.
+  env.SSH_CONNECTION ||= HEADLESS_SSH_CONNECTION;
   env.BROWSER = "/usr/bin/false";
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
   return env;
 }
 
 export function accountHome(accountId: string): string {
-  return accountId === SYSTEM_ACCOUNT_ID ? os.homedir() : profileHome(accountId);
+  return accountId === SYSTEM_ACCOUNT_ID ? REAL_HOME : profileHome(accountId);
 }
 
 export interface RunResult {

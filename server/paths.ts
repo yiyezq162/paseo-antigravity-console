@@ -5,7 +5,10 @@ import path from "node:path";
 import { RECOVERY_FOLDER_NAME } from "../shared/contracts";
 
 /** The daemon user's real home. agy keeps the system sign-in's data in `<home>/.gemini`. */
-export const REAL_HOME = os.homedir();
+export const REAL_HOME = process.env.PASEO_ANTIGRAVITY_REAL_HOME || os.homedir();
+export const REAL_LIBRARY = path.join(REAL_HOME, "Library");
+export const REAL_KEYCHAINS_DIR = path.join(REAL_LIBRARY, "Keychains");
+export const REAL_LOGIN_KEYCHAIN = path.join(REAL_KEYCHAINS_DIR, "login.keychain-db");
 export const REAL_GEMINI = path.join(REAL_HOME, ".gemini");
 /** agy's default app-data directory (`--app-data-dir antigravity-cli`). */
 export const REAL_CLI_DIR = path.join(REAL_GEMINI, "antigravity-cli");
@@ -52,6 +55,26 @@ export function profileHome(accountId: string): string {
 
 export function profileCliDir(accountId: string): string {
   return path.join(profileHome(accountId), ".gemini", "antigravity-cli");
+}
+
+export function profileLibraryDir(accountId: string): string {
+  return path.join(profileHome(accountId), "Library");
+}
+
+export function profileKeychainsDir(accountId: string): string {
+  return path.join(profileLibraryDir(accountId), "Keychains");
+}
+
+export function profileKeychainPath(accountId: string): string {
+  return path.join(profileKeychainsDir(accountId), "account.keychain-db");
+}
+
+export function profilePreferencesDir(accountId: string): string {
+  return path.join(profileLibraryDir(accountId), "Preferences");
+}
+
+export function profileSecurityPlistPath(accountId: string): string {
+  return path.join(profilePreferencesDir(accountId), "com.apple.security.plist");
 }
 
 async function isExecutable(file: string): Promise<boolean> {

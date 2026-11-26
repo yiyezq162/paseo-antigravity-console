@@ -4,17 +4,21 @@ import {
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
   isAntigravityProvider,
+  quotaPoolForModel,
   type FallbackEvent,
+  type FallbackSettings,
 } from "../shared/contracts";
 import type { AccountService } from "./accounts";
 import { sessionEnv } from "./agy";
 import { conversationIdFrom } from "./context";
+import { belowSoftQuota } from "./fallback";
 import type { PaseoApi } from "./types";
 
-/** Agents that switch account once their running turn ends, plus in-flight manual switches. */
+/** Tracks deferred account switches and reloads that already selected a target. */
 export class PendingSwitches {
   private readonly pending = new Map<string, string>();
-  private readonly manualSwitching = new Set<string>();
+  private readonly operations = new Map<string, Promise<unknown>>();
+  private readonly manualListeners = new Set<(agentId: string) => void>();
 
   set(agentId: string, accountId: string): void {
     this.pending.set(agentId, accountId);
@@ -30,16 +34,28 @@ export class PendingSwitches {
     this.pending.delete(agentId);
   }
 
-  beginManual(agentId: string): void {
-    this.manualSwitching.add(agentId);
+  isSwitching(agentId: string): boolean {
+    return this.pending.has(agentId) || this.operations.has(agentId);
   }
 
-  endManual(agentId: string): void {
-    this.manualSwitching.delete(agentId);
+  onManualSwitch(listener: (agentId: string) => void): () => void {
+    this.manualListeners.add(listener);
+    return () => this.manualListeners.delete(listener);
   }
 
-  isManual(agentId: string): boolean {
-    return this.manualSwitching.has(agentId);
+  notifyManualSwitch(agentId: string): void {
+    for (const listener of this.manualListeners) listener(agentId);
+  }
+
+  async run<T>(agentId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.operations.get(agentId) ?? Promise.resolve();
+    const next = previous.then(task, task);
+    this.operations.set(agentId, next);
+    try {
+      return await next;
+    } finally {
+      if (this.operations.get(agentId) === next) this.operations.delete(agentId);
+    }
   }
 }
 
@@ -51,6 +67,7 @@ export interface SwitchInput {
   manual?: boolean;
   /** Live account when it differs from the agent's saved selection. */
   runningAccountId?: string;
+  signal?: AbortSignal;
 }
 
 export interface SwitchOutcome {
@@ -65,9 +82,20 @@ export async function switchAgentAccount(
   pending: PendingSwitches,
   input: SwitchInput,
 ): Promise<SwitchOutcome> {
+  if (input.manual) pending.notifyManualSwitch(input.agentId);
+  return pending.run(input.agentId, () => applyAccountSwitch(paseo, service, pending, input));
+}
+
+async function applyAccountSwitch(
+  paseo: PaseoApi,
+  service: AccountService,
+  pending: PendingSwitches,
+  input: SwitchInput,
+): Promise<SwitchOutcome> {
   const target = service.requireAccount(input.accountId);
   if (target?.unsafeDetail) throw new Error(target.unsafeDetail);
   const accountLabel = service.labelOf(input.accountId);
+  if (input.signal?.aborted) return { result: "unchanged", accountLabel };
   const status = target ? (await service.quotaFor(input.accountId, 5 * 60_000)).status : service.knownStatus(input.accountId);
   if (target && status === "signed-out") {
     throw new Error(`Sign in to "${accountLabel}" in Antigravity accounts before moving an agent to it.`);
@@ -84,6 +112,7 @@ export async function switchAgentAccount(
   }
   if (agent.archivedAt) throw new Error("That agent is archived.");
   const current = accountIdFromMetadata(agent.metadata);
+  if (input.signal?.aborted) return { result: "unchanged", accountLabel };
   if (current === input.accountId && (input.runningAccountId ?? current) === input.accountId) {
     pending.delete(input.agentId);
     return { result: "unchanged", accountLabel };
@@ -93,10 +122,10 @@ export async function switchAgentAccount(
   const running = agent.status === "running" || agent.status === "initializing";
   if (input.when === "after-turn" && running) {
     pending.set(input.agentId, input.accountId);
+    if (input.manual) await service.recordLastUsed(input.accountId);
     return { result: "scheduled", accountLabel };
   }
   pending.delete(input.agentId);
-  if (input.manual) pending.beginManual(input.agentId);
   try {
     await handle.reload();
   } catch (error) {
@@ -111,9 +140,8 @@ export async function switchAgentAccount(
       `"${accountLabel}" could not open this agent: ${reason}` +
         (restored ? ` The agent stays on "${service.labelOf(current)}".` : ""),
     );
-  } finally {
-    if (input.manual) pending.endManual(input.agentId);
   }
+  if (input.manual) await service.recordLastUsed(input.accountId);
   return { result: "switched", accountLabel };
 }
 
@@ -187,7 +215,7 @@ export async function migrateAccountAgents(
   return { switched, scheduled, skipped, failed, targetLabel };
 }
 
-/** The fallback controller's part of the session-open path; kept as an interface to avoid an import cycle. */
+/** The fallback controller's account selection for new agents and session opens. */
 export interface OpenFallback {
   setActiveAccounts(accounts: ReadonlyMap<string, string>): void;
   healthOf(accountId: string, model?: string | null): Promise<FallbackEvent["reason"] | null>;
@@ -199,7 +227,13 @@ export interface OpenFallback {
     record: boolean,
     model?: string | null,
   ): Promise<string | null>;
-  pickNext(current: string, tried: ReadonlySet<string>, model?: string | null): Promise<string | null>;
+  pickNext(
+    current: string,
+    tried: ReadonlySet<string>,
+    model?: string | null,
+    strategy?: FallbackSettings["strategy"],
+    healthyOnly?: boolean,
+  ): Promise<string | null>;
 }
 
 export interface HookObservers {
@@ -234,15 +268,19 @@ export function registerHooks(
       if (!isAntigravityProvider(request.config.provider)) return undefined;
       await service.init();
       const metadata = request.metadata ?? {};
-      if (typeof metadata[ACCOUNT_METADATA_KEY] === "string") return undefined;
+      if (typeof metadata[ACCOUNT_METADATA_KEY] === "string") {
+        await service.recordLastUsed(accountIdFromMetadata(metadata));
+        return undefined;
+      }
       const state = await service.state();
       const model = request.config.model ?? null;
-      let chosen = state.defaultAccountId;
+      let chosen = state.effectiveDefaultAccountId;
       const fallbackSettings = service.fallbackSettings();
       if (fallbackSettings.enabled && fallback) {
         const problem = await fallback.healthOf(chosen, model);
-        if (problem) {
-          const better = await fallback.pickNext(chosen, new Set([chosen]), model);
+        const low = belowSoftQuota(service.knownQuota(chosen), quotaPoolForModel(model), fallbackSettings.softQuotaThreshold);
+        if (problem || low) {
+          const better = await fallback.pickNext(chosen, new Set([chosen]), model, undefined, !problem);
           if (better) chosen = better;
         }
       }
@@ -250,6 +288,7 @@ export function registerHooks(
         const account = service.store.get(chosen);
         const status = service.knownStatus(chosen);
         if (account && !account.unsafeDetail && status !== "signed-out" && status !== "banned") {
+          await service.recordLastUsed(chosen);
           return { ...request, metadata: { ...metadata, [ACCOUNT_METADATA_KEY]: chosen } };
         }
       }
@@ -261,6 +300,7 @@ export function registerHooks(
           `antigravity-accounts: default account ${chosen} cannot run; new agent stays on the system sign-in`,
         );
       }
+      await service.recordLastUsed(SYSTEM_ACCOUNT_ID);
       return undefined;
     }),
   );
@@ -272,8 +312,8 @@ export function registerHooks(
       await service.init();
       let accountId = accountIdFromMetadata(request.metadata);
       // Fallback: an account known to be unable to serve gives way to the next one that can,
-      // unless the user explicitly asked to switch this agent to that account right now.
-      if (service.fallbackSettings().enabled && fallback && !pending.isManual(request.agentId)) {
+      // unless an account switch is already applying a selected target.
+      if (service.fallbackSettings().enabled && fallback && !pending.isSwitching(request.agentId)) {
         const snapshot = await paseo.agents
           .ref(request.agentId)
           .refresh()
@@ -380,15 +420,13 @@ export function registerHooks(
       const target = pending.take(agent.id);
       if (!target) return;
       if (accountIdFromMetadata(agent.metadata) !== target) return;
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      pending.beginManual(agent.id);
-      try {
-        await paseo.agents.ref(agent.id).reload();
-      } catch (error) {
-        console.error(`antigravity-accounts: deferred switch of ${agent.id} failed`, error);
-      } finally {
-        pending.endManual(agent.id);
-      }
+      pending.notifyManualSwitch(agent.id);
+      await pending.run(agent.id, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        await paseo.agents.ref(agent.id).reload().catch((error: unknown) => {
+          console.error(`antigravity-accounts: deferred switch of ${agent.id} failed`, error);
+        });
+      });
     }),
   );
 

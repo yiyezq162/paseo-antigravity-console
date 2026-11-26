@@ -78,7 +78,7 @@ export const accountStatusSchema = z.enum([
   "error",
 ]);
 
-export const failureReasonSchema = z.enum(["quota", "auth", "banned", "region", "transient", "error"]);
+export const failureReasonSchema = z.enum(["quota", "rate-limit", "auth", "banned", "region", "transient", "error"]);
 export type FailureReason = z.infer<typeof failureReasonSchema>;
 
 export const accountCooldownSchema = z.object({
@@ -131,6 +131,9 @@ export type QuotaBucket = z.infer<typeof quotaBucketSchema>;
 export const fallbackStrategySchema = z.enum(["order", "quota", "reset"]);
 export type FallbackStrategy = z.infer<typeof fallbackStrategySchema>;
 
+export const newAgentAccountModeSchema = z.enum(["last-used", "fixed"]);
+export type NewAgentAccountMode = z.infer<typeof newAgentAccountModeSchema>;
+
 /** Automatic account fallback when an Antigravity turn fails. */
 export const fallbackSettingsSchema = z.object({
   enabled: z.boolean(),
@@ -138,6 +141,8 @@ export const fallbackSettingsSchema = z.object({
   retries: z.number().int().min(0).max(3),
   /** order: list order; quota: highest remaining quota for the model's pool; reset: soonest reset with quota left. */
   strategy: fallbackStrategySchema,
+  softQuotaThreshold: z.number().min(0).max(0.5),
+  maxSwitchesPerWindow: z.number().int().min(0).max(10),
 });
 
 export type FallbackSettings = z.infer<typeof fallbackSettingsSchema>;
@@ -146,6 +151,9 @@ export const accountsStateSchema = z.object({
   /** Accounts in configured fallback priority order. */
   accounts: z.array(accountSummarySchema),
   defaultAccountId: accountIdSchema,
+  newAgentAccountMode: newAgentAccountModeSchema,
+  lastUsedAccountId: accountIdSchema.nullable(),
+  effectiveDefaultAccountId: accountIdSchema,
   /** Resolved agy executable, or null when it was not found. */
   agyPath: z.string().nullable(),
   agyVersion: z.string().nullable(),
@@ -191,7 +199,7 @@ export const renameAccountRpc = defineRpc({
 /** Chooses the account new Antigravity agents get. */
 export const setDefaultAccountRpc = defineRpc({
   name: "accounts.set-default",
-  input: z.object({ accountId: accountIdSchema }).strict(),
+  input: z.object({ accountId: accountIdSchema.optional(), mode: newAgentAccountModeSchema.optional() }).strict(),
   output: accountsStateSchema,
 });
 
@@ -554,7 +562,7 @@ export const setFallbackRpc = defineRpc({
 export const FALLBACK_TIMELINE_KIND = "antigravity-fallback";
 
 export const fallbackEventSchema = z.object({
-  event: z.enum(["retry", "switch", "exhausted"]),
+  event: z.enum(["retry", "switch", "exhausted", "throttled"]),
   /** quota: limit reached; auth: sign-in rejected; transient: may pass; error: anything else. */
   reason: failureReasonSchema,
   from: z.string(),

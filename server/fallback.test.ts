@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { PluginHookContext, PluginHookPayload, PluginServerContext, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { ACCOUNT_METADATA_KEY, SYSTEM_ACCOUNT_ID, type AccountSummary, type FallbackStrategy, type QuotaGroup } from "../shared/contracts";
 import type { AccountService } from "./accounts";
@@ -51,7 +52,7 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const remove of removeHooks) remove();
   removeHooks = [];
-  fallback?.dispose();
+  await fallback?.dispose();
   service?.dispose();
   fallback = undefined;
   service = undefined;
@@ -63,7 +64,11 @@ afterEach(async () => {
 
 type Seed = [id: string, status: AccountSummary["status"], quota?: QuotaGroup[]];
 
-async function setup(accounts: Seed[], metadataAccountId = SYSTEM_ACCOUNT_ID) {
+async function setup(
+  accounts: Seed[],
+  metadataAccountId = SYSTEM_ACCOUNT_ID,
+  delays?: ConstructorParameters<typeof FallbackController>[3],
+) {
   const { AccountService } = await import("./accounts");
   const { FallbackController } = await import("./fallback");
   const { PendingSwitches, registerHooks } = await import("./hooks");
@@ -84,7 +89,12 @@ async function setup(accounts: Seed[], metadataAccountId = SYSTEM_ACCOUNT_ID) {
   await service.init();
   const pending = new PendingSwitches();
   const orchestrator = new OrchestratorSettings(service);
-  fallback = new FallbackController(service, pending, orchestrator);
+  fallback = new FallbackController(service, pending, orchestrator, {
+    resumeDelayMs: () => 0,
+    switchQueueDelayMs: () => 0,
+    retryBaseMs: 0,
+    ...delays,
+  });
   const hooks = new Map<string, unknown>();
   const server = {
     addHook(name: string, callback: unknown) {
@@ -123,9 +133,12 @@ async function setup(accounts: Seed[], metadataAccountId = SYSTEM_ACCOUNT_ID) {
   const paseo = { agents: { ref: () => handle, list: listAgents } } as unknown as PaseoApi;
   const hookContext: PluginHookContext = { paseo, signal: new AbortController().signal };
   const afterTurn = hooks.get("agent.turn.after") as (event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext) => Promise<void>;
-  const turn = (outcome: PluginTurnOutcome, turnId: string | null = "turn-1") => afterTurn({ agent, turnId, outcome }, hookContext);
+  const turn = async (outcome: PluginTurnOutcome, turnId: string | null = "turn-1") => {
+    await afterTurn({ agent, turnId, outcome }, hookContext);
+    if (!delays) await delay(0);
+  };
   const fail = (message: string, code?: string) => turn({ kind: "failed", error: { message, code } });
-  return { service, fallback, pending, paseo, listAgents, handle, turn, fail, activeAccounts, hooks, hookContext, orchestrator };
+  return { service, fallback, pending, paseo, listAgents, agent, handle, turn, fail, activeAccounts, hooks, hookContext, orchestrator };
 }
 
 it.each([
@@ -136,7 +149,13 @@ it.each([
   [REGION_ERROR, undefined, "region"],
   ["Antigravity is not currently available in your location", "403", "region"],
   ["Quota exhausted", "429", "quota"],
-  ["Unsupported region", "429", "quota"],
+  ["Unsupported region", "429", "rate-limit"],
+  ["Unsupported region", "403", "region"],
+  ["MODEL_CAPACITY_EXHAUSTED: Resource exhausted", "429", "transient"],
+  ["Service overloaded, individual quota unavailable", "429", "transient"],
+  ["Too many requests", undefined, "rate-limit"],
+  ["requests per minute exceeded", undefined, "rate-limit"],
+  ["Weekly quota reached; too many requests", "429", "quota"],
   ["HTTP 403: access forbidden", undefined, "auth"],
   ["Invalid credentials", "401", "auth"],
   ["503 server unavailable", undefined, "transient"],
@@ -434,4 +453,326 @@ it("reports limited quota as unavailable and a persisted ban as an error", async
   });
   await expect(usage.fetch({ accountId: BANNED })).resolves.toEqual({ status: "error", error: TOS_ERROR });
   expect(probeAccount).not.toHaveBeenCalled();
+});
+
+it("retries capacity congestion on the same account, then stops without cooling or switching", async () => {
+  const { service, fallback, handle, fail } = await setup([[AVAILABLE, "signed-in", quota(1)]], SYSTEM_ACCOUNT_ID, {
+    retryBaseMs: 100,
+  });
+  await service.setFallback({ retries: 1 });
+  vi.useFakeTimers();
+  try {
+    await fail("429 RESOURCE_EXHAUSTED: MODEL_CAPACITY_EXHAUSTED");
+    expect(handle.timeline.append).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ event: "retry", reason: "transient", attempt: 1 }),
+    }));
+    await vi.advanceTimersByTimeAsync(99);
+    expect(handle.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handle.send).toHaveBeenCalledExactlyOnceWith("Continue.");
+
+    await fail("MODEL_CAPACITY_EXHAUSTED", "429");
+    expect(handle.timeline.append).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ event: "exhausted", reason: "transient" }),
+    }));
+    expect(handle.reload).not.toHaveBeenCalled();
+    expect(fallback.cooldownsOf(SYSTEM_ACCOUNT_ID)).toEqual([]);
+    expect(probeAccount).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("backs off on a short 429 first, then cools the pool for three minutes and delays the resume", async () => {
+  const { service, fallback, handle, turn, fail } = await setup([[AVAILABLE, "signed-in", quota(0.8)]], SYSTEM_ACCOUNT_ID, {
+    retryBaseMs: 100,
+    resumeDelayMs: () => 50,
+  });
+  await service.setFallback({ retries: 1 });
+  vi.useFakeTimers();
+  try {
+    handle.timeline.refetch.mockResolvedValueOnce({
+      entries: [{ turnId: "turn-1", item: { type: "assistant_message", text: "⚠ Too many requests" } }],
+    });
+    await turn({ kind: "completed" });
+    expect(fallback.cooldownsOf(SYSTEM_ACCOUNT_ID)).toEqual([]);
+    expect(handle.timeline.append).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ event: "retry", reason: "rate-limit", attempt: 1 }),
+    }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(handle.send).toHaveBeenCalledExactlyOnceWith("Continue.");
+    expect(handle.reload).not.toHaveBeenCalled();
+
+    await fail("Too many requests", "429");
+    expect(handle.reload).toHaveBeenCalledOnce();
+    expect(fallback.cooldownsOf(SYSTEM_ACCOUNT_ID)).toEqual([
+      { pool: "gemini", reason: "rate-limit", until: new Date(Date.now() + 3 * 60_000).toISOString() },
+    ]);
+    expect((await service.state()).effectiveDefaultAccountId).toBe(AVAILABLE);
+    await vi.advanceTimersByTimeAsync(49);
+    expect(handle.send).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handle.send).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["new turn", "manual choice"])("cancels a delayed resume after a %s", async (interrupt: string) => {
+  const { switchAgentAccount } = await import("./hooks");
+  const { service, pending, agent, paseo, handle, fail, hooks, hookContext } = await setup([
+    [AVAILABLE, "signed-in", quota(0.8)], [LIMITED, "limited"],
+  ], SYSTEM_ACCOUNT_ID, { resumeDelayMs: () => 200 });
+  vi.useFakeTimers();
+  try {
+    await fail("Quota exhausted", "429");
+    expect(handle.reload).toHaveBeenCalledOnce();
+    if (interrupt === "new turn") {
+      const before = hooks.get("agent.turn.before") as (event: unknown, context: PluginHookContext) => Promise<void>;
+      await before({ agent, turnId: "next-turn" }, hookContext);
+    } else {
+      await expect(switchAgentAccount(paseo, service, pending, {
+        agentId: agent.id, accountId: LIMITED, when: "now", manual: true,
+      })).resolves.toMatchObject({ result: "switched" });
+      expect((await service.state()).lastUsedAccountId).toBe(LIMITED);
+    }
+    await vi.advanceTimersByTimeAsync(200);
+    expect(handle.send).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("persists cooldowns with mode 0600 and reloads, reconciles, clears and prunes them", async () => {
+  const { FallbackController } = await import("./fallback");
+  const { cooldownsFile } = await import("./paths");
+  const { service, pending, fallback, fail } = await setup([[AVAILABLE, "signed-in", quota(0.8)]]);
+  const file = cooldownsFile();
+  await fail("Quota exhausted");
+  const [cooldown] = fallback.cooldownsOf(SYSTEM_ACCOUNT_ID);
+  expect(cooldown).toMatchObject({ reason: "quota", pool: "gemini" });
+  await vi.waitFor(async () => {
+    expect(JSON.parse(await fs.readFile(file, "utf8"))).toEqual({
+      [SYSTEM_ACCOUNT_ID]: { gemini: { reason: "quota", until: Date.parse(cooldown!.until) } },
+    });
+  });
+  expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+  await fallback.dispose();
+
+  const reloaded = new FallbackController(service, pending);
+  await reloaded.load();
+  expect(reloaded.cooldownsOf(SYSTEM_ACCOUNT_ID)).toEqual([cooldown]);
+  expect(await reloaded.healthOf(SYSTEM_ACCOUNT_ID)).toBe("quota");
+  reloaded.reconcileStatus(SYSTEM_ACCOUNT_ID, "signed-in", quota(0.6));
+  await reloaded.dispose();
+  expect(JSON.parse(await fs.readFile(file, "utf8"))).toEqual({});
+
+  const now = Date.now();
+  await fs.writeFile(file, JSON.stringify({
+    [SYSTEM_ACCOUNT_ID]: { all: { until: now - 1, reason: "auth" } },
+    [AVAILABLE]: { gemini: { until: now + 120_000, reason: "rate-limit" } },
+  }));
+  const pruned = new FallbackController(service, pending);
+  await pruned.load();
+  expect(pruned.cooldownsOf(SYSTEM_ACCOUNT_ID)).toEqual([]);
+  await vi.waitFor(async () => {
+    expect(JSON.parse(await fs.readFile(file, "utf8"))).not.toHaveProperty(SYSTEM_ACCOUNT_ID);
+  });
+  expect(pruned.clearCooldown(AVAILABLE)).toBe(true);
+  await pruned.dispose();
+  expect(JSON.parse(await fs.readFile(file, "utf8"))).toEqual({});
+
+  await fs.writeFile(file, "{broken");
+  const corrupt = new FallbackController(service, pending);
+  await corrupt.load();
+  expect(corrupt.cooldownsOf(SYSTEM_ACCOUNT_ID)).toEqual([]);
+  await corrupt.dispose();
+});
+
+it("prefers healthy accounts, falls back by highest soft quota, and honors a zero threshold", async () => {
+  const { service, fallback } = await setup([
+    [LIMITED, "signed-in", quota(0.02)],
+    [OTHER_LIMITED, "signed-in", quota(0.05)],
+    [AVAILABLE, "signed-in", quota(0.6)],
+    [BANNED, "signed-in", quota(0.001)],
+  ]);
+  for (const strategy of ["order", "quota", "reset"] as const) {
+    expect(await fallback.pickNext(SYSTEM_ACCOUNT_ID, new Set(), undefined, strategy)).toBe(AVAILABLE);
+    expect(await fallback.pickNext(SYSTEM_ACCOUNT_ID, new Set([AVAILABLE]), undefined, strategy)).toBe(OTHER_LIMITED);
+  }
+  await service.setFallback({ softQuotaThreshold: 0 });
+  expect(await fallback.pickNext(SYSTEM_ACCOUNT_ID, new Set())).toBe(LIMITED);
+});
+
+it("routes a soft-low default only to a healthy account and keeps completed sessions sticky", async () => {
+  const { service, handle, turn, hooks, hookContext } = await setup([
+    [LIMITED, "signed-in", quota(0.05)],
+    [OTHER_LIMITED, "signed-in", quota(0.04)],
+    [AVAILABLE, "signed-in", quota(0.6)],
+  ], LIMITED);
+  await service.setAccountOptions(SYSTEM_ACCOUNT_ID, { fallbackEnabled: false });
+  await service.recordLastUsed(LIMITED);
+  const create = hooks.get("agent.create.before") as (event: unknown, context: PluginHookContext) => Promise<unknown>;
+  const request = { config: { provider: "antigravity" }, metadata: {} };
+  await expect(create({ request }, hookContext)).resolves.toEqual({
+    ...request, metadata: { [ACCOUNT_METADATA_KEY]: AVAILABLE },
+  });
+  expect((await service.state()).effectiveDefaultAccountId).toBe(AVAILABLE);
+
+  const explicit = { ...request, metadata: { [ACCOUNT_METADATA_KEY]: LIMITED } };
+  await expect(create({ request: explicit }, hookContext)).resolves.toBeUndefined();
+  expect((await service.state()).effectiveDefaultAccountId).toBe(LIMITED);
+  await service.setAccountOptions(AVAILABLE, { fallbackEnabled: false });
+  await expect(create({ request }, hookContext)).resolves.toEqual(explicit);
+  await turn({ kind: "completed" });
+  expect(handle.reload).not.toHaveBeenCalled();
+});
+
+it("records the interactive open redirect after metadata is updated and skips history attribution", async () => {
+  const { service, fallback, agent, handle, paseo } = await setup([[AVAILABLE, "signed-in", quota(0.6)]]);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    expect(await fallback.redirectForOpen(paseo, agent.id, SYSTEM_ACCOUNT_ID, "quota", false)).toBe(AVAILABLE);
+    expect((await service.state()).lastUsedAccountId).toBeNull();
+    expect(await fallback.redirectForOpen(paseo, agent.id, SYSTEM_ACCOUNT_ID, "quota", true)).toBe(AVAILABLE);
+    expect(handle.setMetadata).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1500);
+    await vi.waitFor(async () => expect((await service.state()).lastUsedAccountId).toBe(AVAILABLE));
+    expect(handle.setMetadata).toHaveBeenCalledExactlyOnceWith({ [ACCOUNT_METADATA_KEY]: AVAILABLE });
+    expect(handle.timeline.append).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ event: "switch", reason: "quota", to: AVAILABLE }),
+    }));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("throttles the third switch within the window, allows bans through, and ages out old switches", async () => {
+  const clock = vi.spyOn(Date, "now");
+  const now = Date.now();
+  clock.mockReturnValue(now);
+  const { service, handle, turn, fail } = await setup([
+    [LIMITED, "limited"], [AVAILABLE, "signed-in", quota(0.9)], [OTHER_LIMITED, "limited"],
+  ], SYSTEM_ACCOUNT_ID, { switchWindowMs: 1000 });
+  vi.spyOn(service, "refreshOne").mockResolvedValue(undefined);
+  await fail(REGION_ERROR);
+  await fail(REGION_ERROR);
+  await fail(REGION_ERROR);
+  expect(handle.reload).toHaveBeenCalledTimes(2);
+  expect(handle.timeline.append).toHaveBeenLastCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ event: "throttled", reason: "region" }),
+  }));
+
+  await fail(TOS_ERROR);
+  expect(handle.reload).toHaveBeenCalledTimes(3);
+  expect(handle.timeline.append).toHaveBeenLastCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ event: "switch", reason: "banned", to: OTHER_LIMITED }),
+  }));
+
+  clock.mockReturnValue(now + 10 * 60_000);
+  await turn({ kind: "completed" });
+  await fail(REGION_ERROR);
+  expect(handle.reload).toHaveBeenCalledTimes(4);
+  expect(handle.timeline.append).toHaveBeenLastCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ event: "switch", reason: "region" }),
+  }));
+});
+
+it("serializes concurrent agents' reloads and waits between switching them", async () => {
+  const { service, agent, handle, fail, hooks, hookContext, paseo } = await setup([
+    [AVAILABLE, "signed-in", quota(0.9)],
+  ], SYSTEM_ACCOUNT_ID, { switchQueueDelayMs: () => 30 });
+  vi.spyOn(service, "refreshOne").mockResolvedValue(undefined);
+  let releaseFirst!: () => void;
+  let firstFinishedAt = 0;
+  let secondStartedAt = 0;
+  handle.reload.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => { releaseFirst = resolve; });
+    firstFinishedAt = Date.now();
+  });
+  const second = { ...agent, id: "agent-2" };
+  const secondHandle = {
+    ...handle,
+    refresh: vi.fn(async () => ({ agent: second })),
+    setMetadata: vi.fn(async (metadata: typeof second.metadata) => { second.metadata = metadata; }),
+    reload: vi.fn(async () => { secondStartedAt = Date.now(); }),
+  };
+  vi.spyOn(paseo.agents, "ref").mockImplementation((id: string) => (id === agent.id ? handle : secondHandle));
+  const after = hooks.get("agent.turn.after") as (event: unknown, context: PluginHookContext) => Promise<void>;
+  const first = fail(REGION_ERROR);
+  await vi.waitFor(() => expect(handle.reload).toHaveBeenCalledOnce());
+  const parallel = after({
+    agent: second, turnId: "turn-2", outcome: { kind: "failed", error: { message: REGION_ERROR } },
+  }, hookContext);
+  await delay(20);
+  expect(secondHandle.reload).not.toHaveBeenCalled();
+  releaseFirst();
+  await Promise.all([first, parallel]);
+  expect(secondHandle.reload).toHaveBeenCalledOnce();
+  expect(secondStartedAt - firstFinishedAt).toBeGreaterThanOrEqual(30);
+});
+
+it("records a deferred manual selection but leaves the last-used account untouched on unchanged or failed switches", async () => {
+  const { switchAgentAccount } = await import("./hooks");
+  const { service, pending, agent, handle, paseo } = await setup([[AVAILABLE, "signed-in", quota(0.6)]]);
+  const choose = (accountId: string, when: "now" | "after-turn" = "now") =>
+    switchAgentAccount(paseo, service, pending, { agentId: agent.id, accountId, when, manual: true });
+  await expect(choose(SYSTEM_ACCOUNT_ID)).resolves.toMatchObject({ result: "unchanged" });
+  handle.reload.mockRejectedValueOnce(new Error("Could not launch"));
+  await expect(choose(AVAILABLE)).rejects.toThrow("Could not launch");
+  expect((await service.state()).lastUsedAccountId).toBeNull();
+
+  agent.status = "running";
+  await expect(choose(AVAILABLE, "after-turn")).resolves.toMatchObject({ result: "scheduled" });
+  expect((await service.state()).lastUsedAccountId).toBe(AVAILABLE);
+});
+
+it.each([true, false])("checks the effective account at startup only when its quota cache needs warming (stale=%s)", async (stale: boolean) => {
+  const { service } = await setup([[AVAILABLE, "signed-in", quota(0.6)]]);
+  const { AccountService } = await import("./accounts");
+  const { dataDir } = await import("./paths");
+  const { default: contribute } = await import("../index.server");
+  await service.recordLastUsed(AVAILABLE);
+  if (stale) {
+    const file = path.join(dataDir(), "status.json");
+    const statuses = JSON.parse(await fs.readFile(file, "utf8"));
+    statuses[AVAILABLE].checkedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    await fs.writeFile(file, JSON.stringify(statuses));
+  }
+
+  vi.spyOn(AccountService.prototype, "agy").mockResolvedValue(path.join(tmp, "fake-agy"));
+  const refreshOne = vi.spyOn(AccountService.prototype, "refreshOne").mockResolvedValue(undefined);
+  const refreshAll = vi.spyOn(AccountService.prototype, "refreshAll").mockResolvedValue(undefined);
+  let listAccounts!: (input: { refresh?: boolean }) => Promise<unknown>;
+  const server = {
+    addHook: () => () => undefined,
+    handle({ name }: { name: string }, handler: typeof listAccounts) {
+      if (name === "accounts.list") listAccounts = handler;
+    },
+    registerUsageSource: () => undefined,
+  } as unknown as PluginServerContext;
+  vi.useFakeTimers();
+  const dispose = contribute(server);
+  try {
+    await listAccounts({});
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(refreshOne).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refreshOne.mock.calls).toEqual(stale ? [[AVAILABLE]] : []);
+    expect(refreshAll).not.toHaveBeenCalled();
+
+    refreshOne.mockClear();
+    await vi.advanceTimersByTimeAsync(8 * 60_000 - 3_001);
+    expect(refreshOne).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refreshOne).toHaveBeenCalledExactlyOnceWith(AVAILABLE);
+    await vi.advanceTimersByTimeAsync(37 * 60_000 - 1);
+    expect(refreshOne).toHaveBeenCalledTimes(5);
+    expect(refreshAll).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refreshAll).toHaveBeenCalledExactlyOnceWith({ background: true });
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
 });

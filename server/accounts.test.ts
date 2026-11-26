@@ -667,3 +667,111 @@ it("keeps file credential checks and catches identity changes when the fallback 
   expect(await service.hasSignInFile(account.id)).toBe(false);
   expect(calls).toHaveLength(securityCalls);
 });
+
+it("loads an older store with last-used mode and fills the fallback defaults", async () => {
+  const { AccountStore } = await import("./store");
+  const id = "a12345678";
+  await fs.mkdir(paths.dataDir(), { recursive: true });
+  await fs.writeFile(paths.storeFile(), JSON.stringify({
+    defaultAccountId: id,
+    accounts: [{ id, label: "Saved account", createdAt: new Date().toISOString() }],
+    fallback: { enabled: false, retries: 1, strategy: "quota" },
+  }));
+  const store = new AccountStore();
+  await expect(store.load()).resolves.toMatchObject({
+    defaultAccountId: id,
+    newAgentAccountMode: "last-used",
+    lastUsedAccountId: null,
+    fallback: { enabled: false, retries: 1, strategy: "quota", softQuotaThreshold: 0.05, maxSwitchesPerWindow: 2 },
+  });
+});
+
+it("records sticky selection atomically, supports both default RPC shapes, and clears a removed selection", async () => {
+  const { AccountStore } = await import("./store");
+  const { setDefaultAccountRpc } = await import("../shared/contracts");
+  const first = await service.create("First");
+  const second = await service.create("Second");
+  await expect(service.setDefaultMode({})).rejects.toThrow("Choose an account or default account mode.");
+  await expect(service.setDefaultMode({ accountId: "affffffff" })).rejects.toThrow("no longer exists");
+  const before = service.currentRevision();
+  await service.recordLastUsed("affffffff");
+  expect(service.currentRevision()).toBe(before);
+  await Promise.all([
+    service.recordLastUsed(first.id),
+    service.recordLastUsed(second.id),
+    service.recordLastUsed(first.id),
+  ]);
+  expect(service.effectiveDefaultAccountId()).toBe(first.id);
+  const recorded = service.currentRevision();
+  await service.recordLastUsed(first.id);
+  expect(service.currentRevision()).toBe(recorded);
+  await expect(new AccountStore().load()).resolves.toMatchObject({ lastUsedAccountId: first.id });
+
+  await service.setDefaultMode(setDefaultAccountRpc.input.parse({ accountId: second.id }));
+  expect(await service.state()).toMatchObject({
+    defaultAccountId: second.id,
+    effectiveDefaultAccountId: second.id,
+    newAgentAccountMode: "fixed",
+    lastUsedAccountId: first.id,
+  });
+  await service.setDefaultMode(setDefaultAccountRpc.input.parse({ mode: "last-used" }));
+  expect(service.effectiveDefaultAccountId()).toBe(first.id);
+  await service.remove(first.id);
+  expect(await service.state()).toMatchObject({
+    defaultAccountId: second.id,
+    effectiveDefaultAccountId: second.id,
+    lastUsedAccountId: null,
+  });
+});
+
+it("staggers a serial background refresh and skips unusable, signed-out, banned and long-cooled accounts", async () => {
+  const signedOut = await service.create("Signed out");
+  const [banned, unsafe, longQuota, longAuth, nearQuota, shortRate] = [
+    "a10000001", "a10000002", "a10000003", "a10000004", "a10000005", "a10000006",
+  ] as const;
+  await service.store.update((data) => {
+    const template = data.accounts[0]!;
+    for (const id of [banned, unsafe, longQuota, longAuth, nearQuota, shortRate]) {
+      data.accounts.push({
+        ...template, id, label: id, bannedDetail: id === banned ? "Banned" : null,
+        unsafeDetail: id === unsafe ? "Unsafe profile" : null,
+      });
+    }
+  });
+  const now = Date.now();
+  service.setCooldownProvider((id) => {
+    if (id === longQuota || id === nearQuota) {
+      return [{ pool: "gemini", reason: "quota", until: new Date(now + (id === longQuota ? 6 : 4) * 60_000).toISOString() }];
+    }
+    if (id === longAuth) return [{ pool: "all", reason: "auth", until: new Date(now + 6 * 60_000).toISOString() }];
+    if (id === shortRate) return [{ pool: "gemini", reason: "rate-limit", until: new Date(now + 3 * 60_000).toISOString() }];
+    return [];
+  });
+  let releaseFirst!: () => void;
+  let firstFinished = 0;
+  const dates: number[] = [];
+  const probe = vi.spyOn(service, "refreshOne").mockImplementation(async (id: string) => {
+    dates.push(Date.now());
+    if (id === systemId && dates.length === 1) {
+      await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      firstFinished = Date.now();
+    }
+  });
+  const staggerMs = vi.fn(() => 25);
+  const sweep = service.refreshAll({ background: true, staggerMs });
+  await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
+  expect(staggerMs).not.toHaveBeenCalled();
+  releaseFirst();
+  await sweep;
+  expect(probe.mock.calls.map(([id]: [string]) => id)).toEqual([systemId, nearQuota, shortRate]);
+  expect(staggerMs).toHaveBeenCalledTimes(2);
+  expect(dates[1]! - firstFinished).toBeGreaterThanOrEqual(25);
+  expect(dates[2]! - dates[1]!).toBeGreaterThanOrEqual(25);
+
+  probe.mockClear();
+  await service.refreshAll({ forcePlan: true, staggerMs: () => 0 });
+  expect(probe.mock.calls.map(([id]: [string]) => id)).toEqual([
+    systemId, signedOut.id, banned, unsafe, longQuota, longAuth, nearQuota, shortRate,
+  ]);
+  expect(probe).toHaveBeenLastCalledWith(shortRate, { forcePlan: true });
+});

@@ -29,6 +29,10 @@ import { font, radius, space, tint, type Colors } from "./theme";
 import { Avatar, Button, Callout, Muted } from "./ui";
 import { useAccounts } from "./useAccounts";
 
+const LAST_USED_OPTION_VALUE = "__last_used__";
+const SOFT_QUOTA_PRESETS = [0, 0.05, 0.1, 0.15] as const;
+const MAX_SWITCH_PRESETS = [0, 1, 2, 3, 5] as const;
+
 type Dialog =
   | { kind: "add" }
   | { kind: "rename"; account: AccountSummary }
@@ -155,7 +159,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
         });
       case "makeDefault":
         return void track(account.id, action, async () => {
-          accept(await setDefault(input));
+          accept(await setDefault({ accountId: account.id, mode: "fixed" }));
         });
       case "moveUp":
         return void track(account.id, action, async () => {
@@ -199,12 +203,24 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const columns = contentWidth >= 820 ? 2 : 1;
   const cardWidth = columns === 2 ? (contentWidth - gap) / 2 : contentWidth;
   const profiles = data?.accounts.filter((account) => account.kind === "profile") ?? [];
-  const fallback = data?.accounts.find((account) => account.id === data.defaultAccountId);
-  const defaultBanned = fallback?.status === "banned";
+  const effectiveDefault = data?.accounts.find((account) => account.id === data.effectiveDefaultAccountId);
+  const defaultBanned = effectiveDefault?.status === "banned";
   const defaultUnavailable = Boolean(
-    fallback &&
-      (defaultBanned || !fallback.usable || (fallback.kind === "profile" && fallback.status === "signed-out")),
+    effectiveDefault &&
+      (defaultBanned ||
+        !effectiveDefault.usable ||
+        (effectiveDefault.kind === "profile" && effectiveDefault.status === "signed-out")),
   );
+  const softQuotaValues = data
+    ? SOFT_QUOTA_PRESETS.includes(data.fallback.softQuotaThreshold as (typeof SOFT_QUOTA_PRESETS)[number])
+      ? [...SOFT_QUOTA_PRESETS]
+      : [...SOFT_QUOTA_PRESETS, data.fallback.softQuotaThreshold].sort((a, b) => a - b)
+    : [...SOFT_QUOTA_PRESETS];
+  const maxSwitchValues = data
+    ? MAX_SWITCH_PRESETS.includes(data.fallback.maxSwitchesPerWindow as (typeof MAX_SWITCH_PRESETS)[number])
+      ? [...MAX_SWITCH_PRESETS]
+      : [...MAX_SWITCH_PRESETS, data.fallback.maxSwitchesPerWindow].sort((a, b) => a - b)
+    : [...MAX_SWITCH_PRESETS];
   // An odd number of cards leaves room for the add tile beside the last one.
   const showAddTile = data !== undefined && (profiles.length === 0 || (columns === 2 && data.accounts.length % 2 === 1));
 
@@ -302,6 +318,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                         now={now}
                         busy={busy[account.id] ?? null}
                         compact={compact}
+                        isLastUsedMode={data.newAgentAccountMode === "last-used"}
                         canMoveUp={index > 0}
                         canMoveDown={index < data.accounts.length - 1}
                         menuOpen={isOpen}
@@ -327,18 +344,28 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               <SettingsCard>
                 <SettingsSelect
                   label={t("overview.default")}
-                  value={data.defaultAccountId}
-                  options={data.accounts
-                    .filter((account) => account.usable && (account.status !== "banned" || account.id === data.defaultAccountId))
-                    .map((account) => ({
-                      value: account.id,
-                      label:
-                        account.status === "banned"
-                          ? `${displayLabel(account.label, t, account.kind)} · ${t("status.banned")}`
-                          : displayLabel(account.label, t, account.kind),
-                    }))}
-                  onValueChange={(accountId) => {
-                    void setDefault({ accountId })
+                  value={data.newAgentAccountMode === "last-used" ? LAST_USED_OPTION_VALUE : data.defaultAccountId}
+                  options={[
+                    {
+                      value: LAST_USED_OPTION_VALUE,
+                      label: t("overview.defaultLastUsed", {
+                        label: effectiveDefault ? displayLabel(effectiveDefault.label, t, effectiveDefault.kind) : "",
+                      }),
+                    },
+                    ...data.accounts
+                      .filter((account) => account.usable && (account.status !== "banned" || account.id === data.defaultAccountId))
+                      .map((account) => ({
+                        value: account.id,
+                        label:
+                          account.status === "banned"
+                            ? `${displayLabel(account.label, t, account.kind)} · ${t("status.banned")}`
+                            : displayLabel(account.label, t, account.kind),
+                      })),
+                  ]}
+                  onValueChange={(value) => {
+                    void setDefault(
+                      value === LAST_USED_OPTION_VALUE ? { mode: "last-used" } : { accountId: value, mode: "fixed" },
+                    )
                       .then(accept)
                       .catch((reason: unknown) => toast.error(errorMessage(reason)));
                   }}
@@ -381,6 +408,34 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                       .catch((reason: unknown) => toast.error(errorMessage(reason)));
                   }}
                 />
+                <SettingsSelect
+                  label={t("settings.softQuota")}
+                  disabled={!data.fallback.enabled}
+                  value={String(data.fallback.softQuotaThreshold)}
+                  options={softQuotaValues.map((threshold) => ({
+                    value: String(threshold),
+                    label: threshold === 0 ? t("settings.softQuotaOff") : `${Number((threshold * 100).toFixed(2))}%`,
+                  }))}
+                  onValueChange={(value) => {
+                    void setFallback({ softQuotaThreshold: Number(value) })
+                      .then(accept)
+                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                  }}
+                />
+                <SettingsSelect
+                  label={t("settings.maxSwitches")}
+                  disabled={!data.fallback.enabled}
+                  value={String(data.fallback.maxSwitchesPerWindow)}
+                  options={maxSwitchValues.map((count) => ({
+                    value: String(count),
+                    label: count === 0 ? t("settings.maxSwitchesUnlimited") : t("settings.maxSwitchesCount", { count }),
+                  }))}
+                  onValueChange={(value) => {
+                    void setFallback({ maxSwitchesPerWindow: Number(value) })
+                      .then(accept)
+                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                  }}
+                />
                 <OrchestratorRows colors={colors} accounts={data.accounts} onChange={(state) => observation.setOrchestrator(state)} />
                 <SettingsRow label={t("overview.cli")} hint={data.agyPath ?? undefined}>
                   <Text style={{ ...font.small, color: data.agyPath ? colors.foreground : colors.statusWarning }}>
@@ -388,13 +443,13 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                   </Text>
                 </SettingsRow>
               </SettingsCard>
-              {defaultUnavailable && fallback ? (
+              {defaultUnavailable && effectiveDefault ? (
                 <Callout
                   colors={colors}
                   tone={defaultBanned ? "danger" : "warning"}
                   icon={defaultBanned ? "ShieldAlert" : "TriangleAlert"}
                   title={t(defaultBanned ? "overview.defaultBanned" : "overview.defaultUnavailable", {
-                    label: displayLabel(fallback.label, t, fallback.kind),
+                    label: displayLabel(effectiveDefault.label, t, effectiveDefault.kind),
                   })}
                 />
               ) : null}

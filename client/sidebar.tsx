@@ -48,12 +48,12 @@ function Meter({ colors, label, bucket, locale }: { colors: Colors; label: strin
   );
 }
 
-/** Footer row: the default account's 5-hour and weekly quota left, as meters. */
+/** Footer row: the effective default account's 5-hour and weekly quota left, as meters. */
 export function QuotaSidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
   const { colors } = theme;
   const { t, locale } = useTranslation(messages);
   const { data } = useAccounts();
-  const account = data?.accounts.find((entry) => entry.id === data.defaultAccountId);
+  const account = data?.accounts.find((entry) => entry.id === data.effectiveDefaultAccountId);
   const group = account?.quota ? primaryGroup(account.quota) : null;
   const fiveHour = bucketFor(group, "5h");
   const weekly = bucketFor(group, "weekly");

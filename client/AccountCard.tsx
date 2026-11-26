@@ -260,6 +260,7 @@ export function AccountCard({
   now,
   busy,
   compact,
+  isLastUsedMode = false,
   canMoveUp,
   canMoveDown,
   menuOpen,
@@ -273,6 +274,7 @@ export function AccountCard({
   now: number;
   busy: CardAction | null;
   compact: boolean;
+  isLastUsedMode?: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;
   menuOpen: boolean;
@@ -299,7 +301,7 @@ export function AccountCard({
   const menuItems: Array<{ id: CardAction; label: string; icon: string; danger?: boolean }> = [
     { id: "rename", label: t("action.rename"), icon: "PenLine" },
   ];
-  if (!account.isDefaultForNewAgents && account.usable && account.status !== "banned") {
+  if ((!account.isDefaultForNewAgents || isLastUsedMode) && account.usable && account.status !== "banned") {
     menuItems.push({ id: "makeDefault", label: t("action.makeDefault"), icon: "Star" });
   }
   if (canMoveUp) menuItems.push({ id: "moveUp", label: t("action.moveUp"), icon: "ArrowUp" });

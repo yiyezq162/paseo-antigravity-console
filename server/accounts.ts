@@ -1,11 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   SYSTEM_ACCOUNT_ID,
   type AccountCooldown,
   type AccountSummary,
   type AccountsState,
   type FallbackSettings,
+  type NewAgentAccountMode,
   type OrchestratorChoice,
   type QuotaGroup,
   type SavedFiles,
@@ -494,10 +496,34 @@ export class AccountService {
     return task;
   }
 
-  async refreshAll(options?: { forcePlan?: boolean }): Promise<void> {
+  async refreshAll(options?: { forcePlan?: boolean; background?: boolean; staggerMs?: () => number }): Promise<void> {
     await this.agy(true);
     const ids = orderedAccountIds(this.store.snapshot());
-    await Promise.all(ids.map((id) => this.refreshOne(id, options)));
+    const background = options?.background ?? false;
+    const staggerMs = options?.staggerMs ?? (background
+      ? () => 2000 + Math.floor(Math.random() * 3001)
+      : () => 300 + Math.floor(Math.random() * 301));
+    const errors: unknown[] = [];
+    let probed = false;
+    for (const id of ids) {
+      if (background) {
+        const status = this.knownStatus(id);
+        if (this.store.get(id)?.unsafeDetail || status === "banned" || status === "signed-out") continue;
+        const cutoff = Date.now() + 5 * 60_000;
+        if (this.cooldownProvider(id).some(({ reason, until }) =>
+          (reason === "quota" || reason === "auth") && Date.parse(until) > cutoff
+        )) continue;
+      }
+      const wait = probed ? staggerMs() : 0;
+      if (wait > 0) await delay(wait);
+      probed = true;
+      try {
+        await this.refreshOne(id, { forcePlan: options?.forcePlan });
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length) throw errors[0];
   }
 
   /** Last known status without probing. */
@@ -521,10 +547,8 @@ export class AccountService {
     const data = this.store.snapshot();
     const problems: string[] = [];
     if (!agy) problems.push("agy was not found on this host. Install the Antigravity CLI, then refresh.");
-    const defaultExists =
-      data.defaultAccountId === SYSTEM_ACCOUNT_ID ||
-      data.accounts.some((account) => account.id === data.defaultAccountId);
-    const defaultAccountId = defaultExists ? data.defaultAccountId : SYSTEM_ACCOUNT_ID;
+    const defaultAccountId = this.exists(data.defaultAccountId) ? data.defaultAccountId : SYSTEM_ACCOUNT_ID;
+    const effectiveDefaultAccountId = this.effectiveDefaultAccountId();
     const byId = new Map<string, AccountSummary>();
 
     const system = withBannedDetail(this.runtime.get(SYSTEM_ACCOUNT_ID) ?? UNKNOWN, data.systemBannedDetail);
@@ -532,7 +556,7 @@ export class AccountService {
       id: SYSTEM_ACCOUNT_ID,
       label: data.systemLabel,
       kind: "system",
-      isDefaultForNewAgents: defaultAccountId === SYSTEM_ACCOUNT_ID,
+      isDefaultForNewAgents: effectiveDefaultAccountId === SYSTEM_ACCOUNT_ID,
       status: system.status,
       email: data.systemEmail,
       plan: system.plan?.name ?? null,
@@ -555,7 +579,7 @@ export class AccountService {
         id: account.id,
         label: account.label,
         kind: "profile",
-        isDefaultForNewAgents: defaultAccountId === account.id,
+        isDefaultForNewAgents: effectiveDefaultAccountId === account.id,
         status: status.status,
         email: status.status === "signed-out" ? null : account.email,
         plan: status.plan?.name ?? null,
@@ -577,6 +601,9 @@ export class AccountService {
     return {
       accounts,
       defaultAccountId,
+      newAgentAccountMode: data.newAgentAccountMode,
+      lastUsedAccountId: data.lastUsedAccountId !== null && this.exists(data.lastUsedAccountId) ? data.lastUsedAccountId : null,
+      effectiveDefaultAccountId,
       agyPath: agy,
       agyVersion: this.agyVersionValue,
       problems,
@@ -701,10 +728,35 @@ export class AccountService {
   }
 
   async setDefault(accountId: string): Promise<void> {
-    const account = this.requireAccount(accountId);
-    if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
+    await this.setDefaultMode({ accountId });
+  }
+
+  effectiveDefaultAccountId(): string {
+    const { defaultAccountId, lastUsedAccountId, newAgentAccountMode } = this.store.snapshot();
+    if (newAgentAccountMode === "last-used" && lastUsedAccountId !== null && this.exists(lastUsedAccountId)) {
+      return lastUsedAccountId;
+    }
+    return this.exists(defaultAccountId) ? defaultAccountId : SYSTEM_ACCOUNT_ID;
+  }
+
+  async recordLastUsed(accountId: string): Promise<void> {
+    const updated = await this.store.update((data) => {
+      if (data.lastUsedAccountId === accountId || !this.exists(accountId)) return false;
+      data.lastUsedAccountId = accountId;
+      return true;
+    });
+    if (updated) this.changed();
+  }
+
+  async setDefaultMode({ accountId, mode }: { accountId?: string; mode?: NewAgentAccountMode }): Promise<void> {
+    if (accountId === undefined && mode === undefined) throw new Error("Choose an account or default account mode.");
     await this.store.update((data) => {
-      data.defaultAccountId = accountId;
+      if (accountId !== undefined) {
+        const account = this.requireAccount(accountId);
+        if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
+        data.defaultAccountId = accountId;
+      }
+      data.newAgentAccountMode = mode ?? "fixed";
     });
     this.changed();
   }
@@ -746,6 +798,7 @@ export class AccountService {
       data.accounts = data.accounts.filter((entry) => entry.id !== accountId);
       data.order = data.order.filter((id) => id !== accountId);
       if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+      if (data.lastUsedAccountId === accountId) data.lastUsedAccountId = null;
     });
     this.runtime.delete(accountId);
     this.changed();

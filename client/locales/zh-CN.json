@@ -7,6 +7,7 @@
   "systemName": "系统登录",
   "overview": {
     "default": "新 agent 默认使用",
+    "defaultLastUsed": "跟随上次使用（{{label}}）",
     "cli": "Antigravity CLI",
     "cliMissing": "未找到",
     "cliValue": "agy {{version}}",
@@ -335,14 +336,21 @@
     "strategy": "自动切换选号策略",
     "strategyOrder": "按列表优先级顺序",
     "strategyQuota": "剩余额度最多优先",
-    "strategyReset": "最快重置优先"
+    "strategyReset": "最快重置优先",
+    "softQuota": "软额度保护阈值",
+    "softQuotaOff": "关闭",
+    "maxSwitches": "10 分钟自动切号上限",
+    "maxSwitchesUnlimited": "不限制",
+    "maxSwitchesCount_other": "最多 {{count}} 次"
   },
   "fallback": {
     "switch": "「{{from}}」{{reason}}，已切换到「{{to}}」继续",
     "retry": "「{{from}}」出错，正在重试（{{attempt}}/{{retries}}）",
     "exhausted": "没有可接手的 Antigravity 账号，已停止自动切换",
+    "throttled": "「{{from}}」短时间内切换频繁，已暂停自动切换",
     "reason": {
       "quota": "额度用完",
+      "rate-limit": "触发速率限制",
       "auth": "登录失效",
       "banned": "账号已封禁",
       "region": "地区受限",

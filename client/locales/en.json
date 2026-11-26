@@ -7,6 +7,7 @@
   "systemName": "System sign-in",
   "overview": {
     "default": "New agents use",
+    "defaultLastUsed": "Follow last used ({{label}})",
     "cli": "Antigravity CLI",
     "cliMissing": "Not found",
     "cliValue": "agy {{version}}",
@@ -345,14 +346,22 @@
     "strategy": "Account selection strategy",
     "strategyOrder": "Priority order",
     "strategyQuota": "Most remaining quota",
-    "strategyReset": "Soonest quota reset"
+    "strategyReset": "Soonest quota reset",
+    "softQuota": "Soft quota reserve",
+    "softQuotaOff": "Off",
+    "maxSwitches": "Auto-switch limit (10 min)",
+    "maxSwitchesUnlimited": "Unlimited",
+    "maxSwitchesCount_one": "Up to {{count}} switch",
+    "maxSwitchesCount_other": "Up to {{count}} switches"
   },
   "fallback": {
     "switch": "{{from}}: {{reason}}. Switched to {{to}} and continued.",
     "retry": "{{from}} failed. Retrying ({{attempt}}/{{retries}}).",
     "exhausted": "No Antigravity account can take over. Automatic switching stopped.",
+    "throttled": "Paused automatic switching on “{{from}}” (too many switches recently)",
     "reason": {
       "quota": "quota used up",
+      "rate-limit": "rate limited",
       "auth": "sign-in rejected",
       "banned": "account banned",
       "region": "region restricted",

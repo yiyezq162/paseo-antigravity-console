@@ -4,7 +4,8 @@ import path from "node:path";
 import { z } from "zod";
 import {
   SYSTEM_ACCOUNT_ID,
-  fallbackStrategySchema,
+  fallbackSettingsSchema,
+  newAgentAccountModeSchema,
   orchestratorChoiceSchema,
 } from "../shared/contracts";
 import { storeFile } from "./paths";
@@ -28,6 +29,8 @@ const storedAccountSchema = z.object({
 const storeSchema = z.object({
   version: z.literal(1).default(1),
   defaultAccountId: z.string().default(SYSTEM_ACCOUNT_ID),
+  newAgentAccountMode: newAgentAccountModeSchema.default("last-used"),
+  lastUsedAccountId: z.string().nullable().default(null),
   systemLabel: z.string().default("System sign-in"),
   systemEmail: z.string().nullable().default(null),
   systemBannedDetail: z.string().nullable().default(null),
@@ -35,13 +38,13 @@ const storeSchema = z.object({
   /** Explicit display & fallback priority order of account ids (including "default"). */
   order: z.array(z.string()).default([]),
   accounts: z.array(storedAccountSchema).default([]),
-  fallback: z
-    .object({
-      enabled: z.boolean().default(true),
-      retries: z.number().int().min(0).max(3).default(2),
-      strategy: fallbackStrategySchema.default("order"),
-    })
-    .default({ enabled: true, retries: 2, strategy: "order" }),
+  fallback: fallbackSettingsSchema.extend({
+    enabled: fallbackSettingsSchema.shape.enabled.default(true),
+    retries: fallbackSettingsSchema.shape.retries.default(2),
+    strategy: fallbackSettingsSchema.shape.strategy.default("order"),
+    softQuotaThreshold: fallbackSettingsSchema.shape.softQuotaThreshold.default(0.05),
+    maxSwitchesPerWindow: fallbackSettingsSchema.shape.maxSwitchesPerWindow.default(2),
+  }).prefault({}),
 });
 
 export type StoredAccount = z.infer<typeof storedAccountSchema>;
@@ -106,12 +109,13 @@ export class AccountStore {
     return this.data.accounts.find((account) => account.id === accountId);
   }
 
-  /** Applies a change and writes the file atomically. Changes are serialized. */
+  /** Writes changes atomically in order. Return false to leave the store untouched. */
   async update<T>(change: (data: StoreData) => T): Promise<T> {
     await this.load();
     const run = this.writing.then(async () => {
       const draft = structuredClone(this.data);
       const result = change(draft);
+      if (result === false) return result;
       const next = storeSchema.parse(draft);
       const file = storeFile();
       await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });

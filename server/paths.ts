@@ -44,6 +44,10 @@ export function storeFile(): string {
   return path.join(dataDir(), "accounts.json");
 }
 
+export function cooldownsFile(): string {
+  return path.join(dataDir(), "cooldowns.json");
+}
+
 export function profileRoot(accountId: string): string {
   return path.join(dataDir(), "profiles", accountId);
 }

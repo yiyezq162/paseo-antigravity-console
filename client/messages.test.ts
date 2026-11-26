@@ -1,5 +1,8 @@
 vi.mock("@getpaseo/plugin/client", () => ({ defineTranslations: (value: unknown) => value }));
 
+import { failureReasonSchema } from "../shared/contracts";
+import en from "./locales/en.json";
+import zhCN from "./locales/zh-CN.json";
 import {
   accountStatusBadgeKey,
   classifyAccountError,
@@ -184,5 +187,29 @@ describe("account status helpers", () => {
     expect(accountStatusBadgeKey({ usable: true, status: "error", statusDetail: "Unexpected failure" })).toBe(
       "status.error",
     );
+  });
+});
+
+describe("locales", () => {
+  it("cover all failure reasons and fallback/default-mode settings keys in both en and zh-CN", () => {
+    for (const reason of failureReasonSchema.options) {
+      expect(en.fallback.reason[reason]).toBeTruthy();
+      expect(zhCN.fallback.reason[reason]).toBeTruthy();
+    }
+    expect(en.fallback.throttled).toContain("{{from}}");
+    expect(zhCN.fallback.throttled).toContain("{{from}}");
+    expect(en.overview.defaultLastUsed).toContain("{{label}}");
+    expect(zhCN.overview.defaultLastUsed).toContain("{{label}}");
+    expect(en.settings.softQuota).toBeTruthy();
+    expect(zhCN.settings.softQuota).toBeTruthy();
+    expect(en.settings.softQuotaOff).toBeTruthy();
+    expect(zhCN.settings.softQuotaOff).toBeTruthy();
+    expect(en.settings.maxSwitches).toBeTruthy();
+    expect(zhCN.settings.maxSwitches).toBeTruthy();
+    expect(en.settings.maxSwitchesUnlimited).toBeTruthy();
+    expect(zhCN.settings.maxSwitchesUnlimited).toBeTruthy();
+    expect(en.settings.maxSwitchesCount_one).toContain("{{count}}");
+    expect(en.settings.maxSwitchesCount_other).toContain("{{count}}");
+    expect(zhCN.settings.maxSwitchesCount_other).toContain("{{count}}");
   });
 });

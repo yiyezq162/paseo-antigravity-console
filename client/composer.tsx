@@ -10,7 +10,7 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
   const { t } = useTranslation(messages);
   if (!data) return null;
   const selected = composer.agent.metadata[ACCOUNT_METADATA_KEY];
-  const activeValue = typeof selected === "string" ? selected : data.defaultAccountId;
+  const activeValue = typeof selected === "string" ? selected : data.effectiveDefaultAccountId;
   // Offer usable accounts that are not signed out or banned (keep the currently selected one visible if already picked).
   const selectable = data.accounts.filter(
     (account) => !isAccountUnavailable(account) || (account.usable && account.id === activeValue),

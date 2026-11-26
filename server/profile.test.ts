@@ -141,3 +141,31 @@ it("uses the file fallback on non-macOS and leaves the macOS session SSH environ
   expect(agy.sessionEnv(id, { SSH_CONNECTION: "real connection" }).SSH_CONNECTION).toBe("real connection");
   expect(calls).toEqual([]);
 });
+
+it("removes legacy root state links while sharing configuration and keeping local state", async () => {
+  const isolated = [
+    "antigravity", ".DS_Store", "installation_id", "device-id.json", "machineid",
+    "telemetry.json", "state.json", "cache", "logs", "tmp", "app.LOG", "process.lock", "usage.db", "usage.sqlite",
+  ];
+  const shared = ["config", "settings.json", ".env", "GEMINI.md", "skills", "commands", "policies"];
+  const gemini = path.join(paths.profileHome(id), ".gemini");
+  await fs.mkdir(gemini, { recursive: true });
+  for (const name of [...isolated, ...shared]) {
+    const source = path.join(paths.REAL_GEMINI, name);
+    if (["antigravity", "cache", "logs", "tmp", "skills", "commands", "policies"].includes(name)) await fs.mkdir(source);
+    else await fs.writeFile(source, "system fixture");
+    if (isolated.includes(name)) await fs.symlink(source, path.join(gemini, name));
+  }
+  await fs.writeFile(path.join(gemini, "local-state.sqlite"), "profile-owned state");
+  await profile.ensureProfile(id);
+
+  for (const name of isolated) {
+    await expect(fs.lstat(path.join(gemini, name))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.lstat(path.join(paths.REAL_GEMINI, name))).resolves.toBeDefined();
+  }
+  for (const name of shared) {
+    expect(await fs.readlink(path.join(gemini, name))).toBe(path.join(paths.REAL_GEMINI, name));
+  }
+  expect(await fs.readFile(path.join(gemini, "local-state.sqlite"), "utf8")).toBe("profile-owned state");
+  expect((await fs.lstat(paths.profileCliDir(id))).isDirectory()).toBe(true);
+});

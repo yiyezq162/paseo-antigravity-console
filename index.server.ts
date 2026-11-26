@@ -50,11 +50,18 @@ export default function contribute(server: PluginServerContext) {
   const pricing = new PricingStore();
   const subagents = new SubagentReader(context);
   const orchestrator = new OrchestratorSettings(service);
-  const ready = Promise.all([service.init(), pricing.load()]).then(() => undefined);
+  const fallback = new FallbackController(service, pending, orchestrator);
+  const ready = Promise.all([service.init(), pricing.load(), fallback.load()]).then(() => undefined);
 
-  // Learn every account's state once in the background so the composer can show it.
+  // Warm the active account's cache only when it is missing or stale.
   const warmup = setTimeout(() => {
-    void ready.then(() => service.refreshAll()).catch((error: unknown) => {
+    void ready.then(async () => {
+      const state = await service.state();
+      const account = state.accounts.find(({ id }) => id === state.effectiveDefaultAccountId);
+      if (!account?.checkedAt || Date.now() - Date.parse(account.checkedAt) > 10 * 60_000) {
+        await service.refreshOne(state.effectiveDefaultAccountId);
+      }
+    }).catch((error: unknown) => {
       console.error("antigravity-accounts: initial refresh failed", error);
     });
   }, 3000);
@@ -63,23 +70,21 @@ export default function contribute(server: PluginServerContext) {
   const quotaTimer = setInterval(() => {
     void ready
       .then(async () => {
-        const state = await service.state();
-        await service.refreshOne(state.defaultAccountId);
+        await service.refreshOne(service.effectiveDefaultAccountId());
       })
       .catch(() => undefined);
-  }, 3 * 60_000);
+  }, 8 * 60_000);
   const sweepTimer = setInterval(() => {
     void ready
       .then(async () => {
         await verifyActiveAgentIsolation(service, activeAccounts).catch((error: unknown) => {
           console.error("antigravity-accounts: periodic keychain isolation check failed", error);
         });
-        await service.refreshAll();
+        await service.refreshAll({ background: true });
       })
       .catch(() => undefined);
-  }, 15 * 60_000);
+  }, 45 * 60_000);
 
-  const fallback = new FallbackController(service, pending, orchestrator);
   const removers = registerHooks(server, service, pending, fallback, {
     onConversationAccount: (conversationId, accountId) => stats.recordConversationAccount(conversationId, accountId),
     onAgentArchived: (agentId) => {
@@ -146,9 +151,9 @@ export default function contribute(server: PluginServerContext) {
     return service.state();
   });
 
-  server.handle(setDefaultAccountRpc, async ({ accountId }) => {
+  server.handle(setDefaultAccountRpc, async (input) => {
     await ready;
-    await service.setDefault(accountId);
+    await service.setDefaultMode(input);
     return service.state();
   });
 
@@ -277,7 +282,7 @@ export default function contribute(server: PluginServerContext) {
     clearInterval(quotaTimer);
     clearInterval(sweepTimer);
     for (const remove of removers) remove();
-    fallback.dispose();
+    void fallback.dispose();
     stats.dispose();
     service.dispose();
   };

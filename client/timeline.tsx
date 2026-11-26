@@ -18,9 +18,19 @@ export function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEv
       ? t("fallback.switch", { from, to: displayLabel(event.to ?? "", t), reason })
       : event.event === "retry"
         ? t("fallback.retry", { from, attempt: event.attempt, retries: event.retries })
-        : t("fallback.exhausted");
-  const icon = event.event === "switch" ? "ArrowLeftRight" : event.event === "retry" ? "RotateCcw" : "CircleAlert";
-  const tone = event.event === "exhausted" ? colors.statusWarning : colors.foregroundMuted;
+        : event.event === "throttled"
+          ? t("fallback.throttled", { from })
+          : t("fallback.exhausted");
+  const icon =
+    event.event === "switch"
+      ? "ArrowLeftRight"
+      : event.event === "retry"
+        ? "RotateCcw"
+        : event.event === "throttled"
+          ? "ShieldAlert"
+          : "CircleAlert";
+  const warningTone = event.event === "exhausted" || event.event === "throttled";
+  const tone = warningTone ? colors.statusWarning : colors.foregroundMuted;
   const detail = event.message.trim();
   const showDetail = detail.length > 0 && (event.event !== "switch" || event.reason !== "quota");
   return (
@@ -32,7 +42,7 @@ export function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEv
         paddingVertical: space.xs,
         paddingHorizontal: space.sm,
         borderRadius: 8,
-        backgroundColor: event.event === "exhausted" ? tint(colors.statusWarning, 0.08) : "transparent",
+        backgroundColor: warningTone ? tint(colors.statusWarning, 0.08) : "transparent",
       }}
     >
       <View style={{ paddingTop: 2 }}>

@@ -29,6 +29,8 @@ import {
 
 /** File names that may hold a sign-in. Never mirrored from the real ~/.gemini root. */
 export const CREDENTIAL_NAME = /(auth|token|cred|oauth|keyring|secret|account)/i;
+const PROFILE_ISOLATED_GEMINI_ENTRIES =
+  /^(?:antigravity(?:-cli)?|\.DS_Store)$|^(?:installation[_-]?id|device[_-]?id|machine[_-]?id|telemetry|state|cache|logs?|tmp)\b|\.(?:log|lock|db|sqlite)$/i;
 
 function isSecurityPlistName(name: string): boolean {
   return name.startsWith("com.apple.security.plist");
@@ -136,7 +138,7 @@ async function syncProfile(accountId: string, orchestratorOverride?: Orchestrato
   await mirror(
     REAL_GEMINI,
     gemini,
-    (name) => name === "antigravity-cli" || CREDENTIAL_NAME.test(name),
+    (name) => PROFILE_ISOLATED_GEMINI_ENTRIES.test(name) || CREDENTIAL_NAME.test(name),
   );
 
   const cli = profileCliDir(accountId);

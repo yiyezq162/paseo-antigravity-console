@@ -365,9 +365,11 @@ export function registerHooks(
 
   removers.push(
     server.addHook("agent.turn.before", async ({ agent }) => {
-      if (isAntigravityProvider(agent.provider) && !activeAccounts.has(agent.id)) {
-        activeAccounts.set(agent.id, accountIdFromMetadata(agent.metadata));
-      }
+      if (!isAntigravityProvider(agent.provider)) return;
+      await service.init();
+      const accountId = activeAccounts.get(agent.id) ?? accountIdFromMetadata(agent.metadata);
+      if (!activeAccounts.has(agent.id)) activeAccounts.set(agent.id, accountId);
+      if (!agent.background && !agent.parentAgentId) await service.recordLastUsed(accountId);
     }),
     server.addHook("agent.close.after", async ({ agent }) => {
       activeAccounts.delete(agent.id);

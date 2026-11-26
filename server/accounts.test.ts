@@ -538,6 +538,8 @@ async function registerAccountHooks() {
   const agentFor = (id: string, accountId: string) => ({
     id,
     provider: "antigravity",
+    background: false,
+    parentAgentId: null,
     metadata: { [ACCOUNT_METADATA_KEY]: accountId },
   });
   const open = (agent: ReturnType<typeof agentFor>) => hooks.get("agent.open.before")!({
@@ -555,14 +557,42 @@ it("tracks the launched account across open, turn, and archive hooks", async () 
     const opened = await open(agent);
     expect(opened).toMatchObject({ env: { HOME: paths.profileHome(account.id) } });
     expect(active.get(agent.id)).toBe(account.id);
+    await service.recordLastUsed(systemId);
     await hooks.get("agent.turn.before")!({ agent: { ...agent, metadata: {} } });
     expect(active.get(agent.id)).toBe(account.id);
+    expect(await service.state()).toMatchObject({
+      lastUsedAccountId: account.id,
+      effectiveDefaultAccountId: account.id,
+    });
     write(system, profilePayload);
     await expect(verifyActiveAgentIsolation(service, active)).rejects.toThrow("system keychain was restored");
     await hooks.get("agent.turn.after")!({ agent }, {});
     await hooks.get("agent.archive.after")!({ agent });
     expect(active.size).toBe(0);
     await expect(open(agent)).rejects.toThrow("system keychain changed");
+  } finally {
+    clear();
+  }
+});
+
+it.each([
+  ["background agent", { background: true }],
+  ["subagent", { parentAgentId: "parent" }],
+])("keeps the last-used account when a %s starts a turn", async (_label: string, flags: {
+  background?: boolean;
+  parentAgentId?: string;
+}) => {
+  const account = await service.create("Work");
+  await service.recordLastUsed(systemId);
+  const { hooks, active, agentFor, clear } = await registerAccountHooks();
+  try {
+    const agent = { ...agentFor("agent", account.id), ...flags };
+    await hooks.get("agent.turn.before")!({ agent });
+    expect(active.get(agent.id)).toBe(account.id);
+    expect(await service.state()).toMatchObject({
+      lastUsedAccountId: systemId,
+      effectiveDefaultAccountId: systemId,
+    });
   } finally {
     clear();
   }

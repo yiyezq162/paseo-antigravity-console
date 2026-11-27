@@ -29,6 +29,7 @@ import {
   switchAgentAccountRpc,
   usageDailyRpc,
   usageStatsRpc,
+  verifyAccountIsolationRpc,
   watchAccountsSubscription,
 } from "./shared/contracts";
 import { AccountService } from "./server/accounts";
@@ -111,6 +112,14 @@ export default function contribute(server: PluginServerContext) {
     } else {
       await service.refreshAll({ forcePlan: true });
     }
+    return service.state();
+  });
+
+  server.handle(verifyAccountIsolationRpc, async ({ accountId }) => {
+    await ready;
+    await service.reverifyProfile(accountId);
+    fallback.clearCooldown(accountId);
+    orchestrator.invalidateAccount(accountId);
     return service.state();
   });
 

@@ -284,6 +284,23 @@ describe("system keychain guard", () => {
     expect(after?.secret).toEqual(refreshed);
   });
 
+  it.each([false, true])("accepts a token refresh after a transient missing read (password lookup: %s)", async (duringPassword: boolean) => {
+    const refreshed = payload("system", "refreshed");
+    const guard = new SystemKeychainGuard(realHome, [0]);
+    const before = await guard.captureBaseline();
+    intercept = (args) => {
+      if (args[0] !== "find-generic-password" || args.at(-1) !== system || args.includes("-w") !== duringPassword) return;
+      intercept = undefined;
+      entries.set(loginItem(system), { secret: refreshed, mdat: "refreshed" });
+      return missing;
+    };
+
+    expect(await guard.checkAndRecover()).toEqual({ tampered: false, restored: false, detail: null, kind: "clean" });
+    expect((await guard.captureBaseline())?.refreshTokenHash).toBe(before?.refreshTokenHash);
+    expect((await guard.captureBaseline())?.secret).toEqual(refreshed);
+    expect(calls.some(({ args }) => args[0] === "-i")).toBe(false);
+  });
+
   it("restores the wrapped credential after a different account writes to the system keychain", async () => {
     const original = wrappedPayload("system", "initial");
     entries.set(loginItem(system), { secret: original, mdat: "initial" });
@@ -293,7 +310,7 @@ describe("system keychain guard", () => {
       secret: wrappedPayload("other", "initial", "other@example.invalid"),
       mdat: "later",
     });
-    expect(await guard.checkAndRecover()).toMatchObject({ tampered: true, restored: true });
+    expect(await guard.checkAndRecover()).toMatchObject({ kind: "credential-changed", tampered: true, restored: true });
     expect(entries.get(loginItem(system))?.secret).toEqual(original);
   });
 
@@ -315,7 +332,7 @@ describe("system keychain guard", () => {
     entries.set(loginItem(system), { secret: payload("other"), mdat: "newer" });
     domains.set(realHome, { defaultKeychain: alternate, searchList: [alternate, system] });
     expect(await guard.checkAndRecover()).toEqual({
-      tampered: true, restored: true, detail: expect.stringContaining("defaultKeychain, searchList"),
+      kind: "config-changed", tampered: true, restored: true, detail: expect.stringContaining("defaultKeychain, searchList"),
     });
     expect(entries.get(loginItem(system))?.secret).toEqual(payload("system"));
     expect(await readKeychainConfig(realHome)).toEqual({
@@ -345,7 +362,7 @@ describe("system keychain guard", () => {
     entries.delete(loginItem(system));
     await guard.captureBaseline();
     entries.set(loginItem(system), { secret: payload("other"), mdat: "newer" });
-    expect(await guard.checkAndRecover()).toMatchObject({ tampered: true, restored: true });
+    expect(await guard.checkAndRecover()).toMatchObject({ kind: "credential-changed", tampered: true, restored: true });
     expect(entries.has(loginItem(system))).toBe(false);
   });
 
@@ -353,7 +370,8 @@ describe("system keychain guard", () => {
     const guard = new SystemKeychainGuard(realHome);
     await guard.captureBaseline();
     entries.delete(loginItem(system));
-    expect(await guard.checkAndRecover()).toMatchObject({ tampered: true, restored: true });
+    expect(await guard.checkAndRecover({ settleDelaysMs: [0, 0] }))
+      .toMatchObject({ kind: "system-missing", tampered: true, restored: true });
     expect(entries.get(loginItem(system))?.secret).toEqual(payload("system"));
   });
 

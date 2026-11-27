@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { REAL_HOME, REAL_LOGIN_KEYCHAIN, profileRoot } from "./paths";
 
 export const AGY_KEYCHAIN_SERVICE = "gemini";
@@ -188,8 +189,11 @@ function hash(value: Buffer | string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-async function readSecret(home: string, selector: string[], keychainPath: string): Promise<Buffer> {
-  const output = (await run(home, [...selector, "-w", keychainPath])).replace(/\n$/, "");
+async function readSecret(home: string, selector: string[], keychainPath: string): Promise<Buffer | null> {
+  const password = await security(home, [...selector, "-w", keychainPath]);
+  if (itemNotFound(password)) return null;
+  requireSuccess(password, "find-generic-password");
+  const output = password.stdout.replace(/\n$/, "");
   const prefixed = /^0x((?:[\da-f]{2})+)$/i.exec(output);
   const bareHex = /^(?:[\da-f]{2})+$/i.test(output);
   if (!prefixed && !bareHex) return Buffer.from(output);
@@ -197,6 +201,7 @@ async function readSecret(home: string, selector: string[], keychainPath: string
   // -w prints binary bytes as bare hex on macOS. -g distinguishes that output from a
   // printable password made up of hex digits (or starting with a literal "0x").
   const display = await security(home, [...selector, "-g", keychainPath]);
+  if (itemNotFound(display)) return null;
   requireSuccess(display, "find-generic-password");
   const value = /^password:[ \t]?(.*)$/m.exec(display.stderr)?.[1];
   const binary = /^0x((?:[\da-f]{2})+)(?:[ \t]|$)/i.exec(value ?? "");
@@ -222,6 +227,7 @@ export async function readKeychainEntry(
 
   const metadata = parseSecurityEntryOutput(result.stdout);
   const secret = options?.includeSecret ? await readSecret(home, selector, keychainPath) : null;
+  if (options?.includeSecret && secret === null) return { ...absent };
   let refreshTokenHash: string | null = null;
   if (secret) {
     try {
@@ -477,13 +483,18 @@ export interface GuardResult {
   tampered: boolean;
   restored: boolean;
   detail: string | null;
+  kind: "clean" | "config-changed" | "system-missing" | "credential-changed";
+  observedRefreshTokenHash?: string | null;
 }
 
 export class SystemKeychainGuard {
   private baseline: SystemKeychainSnapshot | null = null;
   private pending: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly realHome = REAL_HOME) {}
+  constructor(
+    private readonly realHome = REAL_HOME,
+    private readonly settleDelaysMs: readonly number[] = [150, 250],
+  ) {}
 
   private serial<T>(task: () => Promise<T>): Promise<T> {
     const next = this.pending.then(task);
@@ -506,13 +517,24 @@ export class SystemKeychainGuard {
   checkAndRecover(options: {
     before?: SystemKeychainSnapshot | null;
     allowSystemTokenRefresh?: boolean;
+    settleDelaysMs?: readonly number[];
   } = {}): Promise<GuardResult> {
     return this.serial(async () => {
-      const clean = { tampered: false, restored: false, detail: null };
+      const clean = { tampered: false, restored: false, detail: null, kind: "clean" } as const;
       if (!isMacKeychainSupported()) return clean;
       const before = options.before ?? this.baseline;
-      const after = await snapshotSystemKeychain(this.realHome);
-      const fields = before ? diffSnapshots(before, after) : [];
+      let after = await snapshotSystemKeychain(this.realHome);
+      let fields = before ? diffSnapshots(before, after) : [];
+      let configChanged = configFields.some((field) => fields.includes(field));
+      if (before?.exists && !after.exists && !configChanged) {
+        for (const ms of options.settleDelaysMs ?? this.settleDelaysMs) {
+          await delay(ms);
+          after = await snapshotSystemKeychain(this.realHome);
+          fields = diffSnapshots(before, after);
+          configChanged = configFields.some((field) => fields.includes(field));
+          if (after.exists || configChanged) break;
+        }
+      }
       const legalRefresh = (original: SystemKeychainSnapshot) =>
         options.allowSystemTokenRefresh !== false && isSystemTokenRefresh(original, after);
       if (!before || fields.length === 0 || legalRefresh(before)) {
@@ -538,6 +560,8 @@ export class SystemKeychainGuard {
       return {
         tampered: true,
         restored,
+        kind: configChanged ? "config-changed" : after.exists ? "credential-changed" : "system-missing",
+        ...(!configChanged && after.exists ? { observedRefreshTokenHash: after.refreshTokenHash } : {}),
         detail: `The system keychain changed (${fields.join(", ")}). ` +
           (restored ? "The system keychain was restored." : "The system keychain could not be restored."),
       };

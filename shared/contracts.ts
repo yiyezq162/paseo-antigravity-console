@@ -182,6 +182,12 @@ export const refreshAccountsRpc = defineRpc({
   output: accountsStateSchema,
 });
 
+export const verifyAccountIsolationRpc = defineRpc({
+  name: "accounts.verify-isolation",
+  input: z.object({ accountId: accountIdSchema }).strict(),
+  output: accountsStateSchema,
+});
+
 /** Creates a profile account. It starts signed out; call signIn.start next. */
 export const createAccountRpc = defineRpc({
   name: "accounts.create",

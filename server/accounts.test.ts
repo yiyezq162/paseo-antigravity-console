@@ -522,6 +522,134 @@ it("accepts an external system refresh and restores a runtime write with no acti
   await expect(service.ensureAccountProfile(first.id)).rejects.toThrow("system keychain changed");
 });
 
+it("attributes a restored runtime write to the profile with the matching refresh token", async () => {
+  const first = await service.create("First");
+  const second = await service.create("Second");
+  write(paths.profileKeychainPath(second.id), profilePayload);
+  write(system, JSON.stringify({ refresh_token: "profile", access_token: "different access" }));
+
+  await expect(service.verifyRuntimeIsolation([first.id, second.id], { hasActiveSystemAgent: true }))
+    .rejects.toThrow("system keychain was restored");
+  expect(credentials.get(item(system))?.value).toBe(systemPayload);
+  expect(service.store.get(first.id)?.unsafeDetail).toBeNull();
+  expect(service.store.get(second.id)?.unsafeDetail).toContain("system keychain changed");
+});
+
+it("keeps active profiles usable after restoring a missing system credential and rerunning their probes", async () => {
+  const first = await service.create("First");
+  const second = await service.create("Second");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const { hooks, active, agentFor, clear } = await registerAccountHooks();
+  const firstAgent = agentFor("first", first.id);
+  active.set(firstAgent.id, first.id);
+  active.set("second", second.id);
+  active.set("system", systemId);
+  active.set("stale", "affffffff");
+  const firstCall = calls.length;
+  credentials.delete(item(system));
+
+  try {
+    await hooks.get("agent.turn.after")!({ agent: firstAgent }, {});
+  } finally {
+    clear();
+  }
+
+  expect(credentials.get(item(system))?.value).toBe(systemPayload);
+  expect(service.store.get(first.id)?.unsafeDetail).toBeNull();
+  expect(service.store.get(second.id)?.unsafeDetail).toBeNull();
+  expect(calls.slice(firstCall).filter(([command]) => command === "add-generic-password")).toHaveLength(2);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("profile isolation was verified"));
+});
+
+it("keeps the runtime shutdown when the isolation probe fails after restoring the system credential", async () => {
+  const account = await service.create("Work");
+  credentials.delete(item(system));
+  failIsolation = true;
+
+  await expect(service.verifyRuntimeIsolation([account.id], { hasActiveSystemAgent: true }))
+    .rejects.toThrow("write probe escaped");
+  expect(credentials.get(item(system))?.value).toBe(systemPayload);
+  expect(service.store.get(account.id)?.unsafeDetail).toContain("write probe escaped");
+});
+
+it("disables the active profile when the missing system credential cannot be restored", async () => {
+  const account = await service.create("Work");
+  await fs.unlink(system);
+
+  await expect(service.verifyRuntimeIsolation([account.id], { hasActiveSystemAgent: true }))
+    .rejects.toThrow("system keychain could not be restored");
+  expect(service.store.get(account.id)?.unsafeDetail).toContain("system keychain could not be restored");
+});
+
+it.each(["signed-in", "limited", "signed-out"] as const)("reverifies a disabled profile as usable and %s", async (status: "signed-in" | "limited" | "signed-out") => {
+  const account = await service.create("Work");
+  const email = "same@example.invalid";
+  await service.store.update((data) => { data.accounts[0]!.email = email; });
+  write(system, profilePayload);
+  await expect(service.verifyRuntimeIsolation([account.id], { hasActiveSystemAgent: false })).rejects.toThrow();
+  if (status !== "signed-out") {
+    write(paths.profileKeychainPath(account.id), profilePayload);
+    agy.probeAccount.mockImplementationOnce(async () => {
+      agy.readAccountEmail.mockResolvedValue(email);
+      return status === "signed-in" ? { kind: status, quota: [] } : { kind: status, detail: "Region restricted" };
+    });
+  }
+  const changed = vi.fn();
+  service.onChange(changed);
+
+  await service.reverifyProfile(account.id);
+
+  expect(service.store.get(account.id)?.unsafeDetail).toBeNull();
+  expect((await service.state()).accounts.find(({ id }) => id === account.id)).toMatchObject({
+    usable: true, status, email: status === "signed-out" ? null : email,
+    ...(status === "signed-out" && { statusDetail: "Not signed in" }),
+  });
+  expect(agy.probeAccount).toHaveBeenCalledTimes(status === "signed-out" ? 0 : 1);
+  expect(changed).toHaveBeenCalled();
+});
+
+it("keeps a disabled profile unusable when re-verification exposes a leaking probe", async () => {
+  const account = await service.create("Work");
+  write(paths.profileKeychainPath(account.id), profilePayload);
+  write(system, profilePayload);
+  await expect(service.verifyRuntimeIsolation([account.id], { hasActiveSystemAgent: false })).rejects.toThrow();
+  failIsolation = true;
+
+  await expect(service.reverifyProfile(account.id)).rejects.toThrow("write probe escaped");
+  expect(agy.probeAccount).not.toHaveBeenCalled();
+  expect(service.store.get(account.id)?.unsafeDetail).toContain("write probe escaped");
+  expect((await service.state()).accounts.find(({ id }) => id === account.id)).toMatchObject({ usable: false });
+});
+
+it("keeps the unsafe state when the refresh during re-verification repeats the original system write", async () => {
+  const account = await service.create("Work");
+  write(paths.profileKeychainPath(account.id), profilePayload);
+  write(system, profilePayload);
+  await expect(service.verifyRuntimeIsolation([account.id], { hasActiveSystemAgent: false })).rejects.toThrow();
+  const unsafeDetail = service.store.get(account.id)?.unsafeDetail;
+  agy.probeAccount.mockImplementationOnce(async () => {
+    write(system, profilePayload);
+    return { kind: "signed-in", quota: [] };
+  });
+
+  await expect(service.reverifyProfile(account.id)).rejects.toThrow("system keychain was restored");
+  expect(credentials.get(item(system))?.value).toBe(systemPayload);
+  expect(service.store.get(account.id)?.unsafeDetail).toBe(unsafeDetail);
+});
+
+it("keeps a disabled profile and its known email when re-verification finds a different sign-in", async () => {
+  const account = await service.create("Work");
+  const email = "original@example.invalid";
+  await service.store.update((data) => { data.accounts[0]!.email = email; });
+  write(paths.profileKeychainPath(account.id), profilePayload);
+  write(system, profilePayload);
+  await expect(service.verifyRuntimeIsolation([account.id], { hasActiveSystemAgent: false })).rejects.toThrow();
+  agy.readAccountEmail.mockImplementation(async (id: string) => id === account.id ? "other@example.invalid" : null);
+
+  await expect(service.reverifyProfile(account.id)).rejects.toThrow("different sign-in email");
+  expect(service.store.get(account.id)).toMatchObject({ email, unsafeDetail: expect.any(String) });
+});
+
 async function registerAccountHooks() {
   const { PendingSwitches, registerHooks, verifyActiveAgentIsolation } = await import("./hooks");
   const { ACCOUNT_METADATA_KEY } = await import("../shared/contracts");

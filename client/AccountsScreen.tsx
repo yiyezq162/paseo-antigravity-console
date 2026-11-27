@@ -13,6 +13,7 @@ import {
   setDefaultAccountRpc,
   setFallbackRpc,
   signOutAccountRpc,
+  verifyAccountIsolationRpc,
   type AccountSummary,
   type FallbackStrategy,
 } from "../shared/contracts";
@@ -103,6 +104,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const setDefault = useRpc(setDefaultAccountRpc);
   const setFallback = useRpc(setFallbackRpc);
   const signOut = useRpc(signOutAccountRpc);
+  const verifyIsolation = useRpc(verifyAccountIsolationRpc);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [busy, setBusy] = useState<Record<string, CardAction | null>>({});
@@ -177,6 +179,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
         return void track(account.id, action, async () => {
           accept(await clearCooldown(input));
           toast.show(t("cooldownCleared", { label: displayLabel(account.label, t, account.kind) }), { variant: "success" });
+        });
+      case "verifyIsolation":
+        return void track(account.id, action, async () => {
+          accept(await verifyIsolation(input));
+          toast.show(t("isolationVerified", { label: displayLabel(account.label, t, account.kind) }), { variant: "success" });
         });
       case "signOut":
         return void track(account.id, action, async () => {

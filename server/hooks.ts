@@ -241,8 +241,13 @@ export interface HookObservers {
   onAgentArchived?: (agentId: string) => void;
 }
 
-export function verifyActiveAgentIsolation(service: AccountService, activeAccounts: ReadonlyMap<string, string>): Promise<void> {
+export function verifyActiveAgentIsolation(
+  service: AccountService,
+  activeAccounts: ReadonlyMap<string, string>,
+  currentAccountId?: string,
+): Promise<void> {
   const accounts = new Set(activeAccounts.values());
+  if (currentAccountId) accounts.add(currentAccountId);
   const hasActiveSystemAgent = accounts.delete(SYSTEM_ACCOUNT_ID);
   return service.verifyRuntimeIsolation([...accounts], { hasActiveSystemAgent });
 }
@@ -384,8 +389,7 @@ export function registerHooks(
       await service.init();
       const accountId = activeAccounts.get(agent.id) ?? accountIdFromMetadata(agent.metadata);
       if (accountId !== SYSTEM_ACCOUNT_ID) {
-        const hasActiveSystemAgent = [...activeAccounts.values()].includes(SYSTEM_ACCOUNT_ID);
-        await service.verifyRuntimeIsolation([accountId], { hasActiveSystemAgent }).catch((error: unknown) => {
+        await verifyActiveAgentIsolation(service, activeAccounts, accountId).catch((error: unknown) => {
           console.error("antigravity-accounts: runtime keychain isolation check failed", error);
         });
       } else if (!hasActiveProfileAgent(activeAccounts)) {

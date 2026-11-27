@@ -14,9 +14,12 @@ import {
 } from "../shared/contracts";
 import { agyVersion, isEligibilityProbeError, probeAccount, readAccountEmail, readPlan, type AccountPlan, type ProbeResult } from "./agy";
 import {
+  AGY_KEYCHAIN_ACCOUNT,
+  AGY_KEYCHAIN_SERVICE,
   SystemKeychainGuard,
   hasProfileCredential,
   isMacKeychainSupported,
+  readKeychainEntry,
   snapshotSystemKeychain,
   verifyProfileIsolation,
   type SystemKeychainSnapshot,
@@ -251,10 +254,7 @@ export class AccountService {
   }
 
   private async markUnsafe(accountIds: readonly string[], detail: string): Promise<void> {
-    const affected = [...new Set(accountIds)].filter((id) => {
-      const account = this.store.get(id);
-      return account && account.unsafeDetail !== detail;
-    });
+    const affected = [...new Set(accountIds)].filter((id) => this.store.get(id));
     if (!affected.length) return;
     for (const id of affected) {
       this.bumpEpoch(id);
@@ -268,26 +268,60 @@ export class AccountService {
       });
     }
     await this.store.update((data) => {
+      let updated = false;
       for (const account of data.accounts) {
-        if (affected.includes(account.id)) account.unsafeDetail = detail;
+        if (affected.includes(account.id) && account.unsafeDetail !== detail) {
+          account.unsafeDetail = detail;
+          updated = true;
+        }
       }
+      return updated;
     });
     this.changed();
   }
 
   private async assertSystemKeychain(
     accountIds: readonly string[],
-    options: { before?: SystemKeychainSnapshot | null } = {},
+    { before, runtime = false }: { before?: SystemKeychainSnapshot | null; runtime?: boolean } = {},
   ): Promise<void> {
-    const check = await this.keychainGuard.checkAndRecover(options).catch(async (error: unknown) => {
+    const check = await this.keychainGuard.checkAndRecover({ before }).catch(async (error: unknown) => {
       await this.markUnsafe(accountIds, "Could not verify the system keychain after running this account.");
       throw error;
     });
-    if (check.tampered) {
-      const detail = check.detail ?? "The system keychain changed.";
-      await this.markUnsafe(accountIds, detail);
-      throw new Error(detail);
+    if (!check.tampered) return;
+
+    let detail = check.detail ?? "The system keychain changed.";
+    let affected = accountIds;
+    if (runtime && check.restored) {
+      const profiles = [...new Set(accountIds)].filter((id) => this.store.get(id));
+      if (check.kind === "system-missing") {
+        for (const id of profiles) this.verifiedProfiles.delete(id);
+        for (const id of profiles) {
+          const result = await verifyProfileIsolation(id, profileHome(id), profileKeychainPath(id));
+          if (!result.ok) {
+            detail += ` Antigravity account isolation could not be verified: ${result.reason}`;
+            break;
+          }
+          this.verifiedProfiles.add(id);
+        }
+        if (profiles.every((id) => this.verifiedProfiles.has(id))) {
+          console.warn("antigravity-accounts: the missing system keychain credential was restored and profile isolation was verified.");
+          return;
+        }
+      } else if (check.kind === "credential-changed" && check.observedRefreshTokenHash) {
+        // The guard has already restored the system entry. Attribute the write using its pre-recovery hash.
+        const observedHash = check.observedRefreshTokenHash;
+        const matches = await Promise.all(profiles.map(async (id) => {
+          const entry = await readKeychainEntry(profileHome(id), profileKeychainPath(id),
+            AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, { includeSecret: true });
+          return entry.refreshTokenHash === observedHash ? [id] : [];
+        })).catch(() => []);
+        const matched = matches.flat();
+        if (matched.length) affected = matched;
+      }
     }
+    await this.markUnsafe(affected, detail);
+    throw new Error(detail);
   }
 
   private protectSystemKeychain<T>(
@@ -312,7 +346,7 @@ export class AccountService {
   ): Promise<void> {
     this.pruneSignInBackups();
     if (!isMacKeychainSupported() || !accountIds.length) return;
-    await this.serializeKeychainOperation(() => this.assertSystemKeychain(accountIds));
+    await this.serializeKeychainOperation(() => this.assertSystemKeychain(accountIds, { runtime: true }));
   }
 
   private async prepareProfile(
@@ -394,7 +428,7 @@ export class AccountService {
   }
 
   /** Re-checks sign-in and quota for one account. Concurrent calls of the same epoch share one probe. */
-  refreshOne(accountId: string, options?: { forcePlan?: boolean; verifySignIn?: boolean }): Promise<void> {
+  refreshOne(accountId: string, options?: { forcePlan?: boolean; verifySignIn?: boolean; expectedEmail?: string }): Promise<void> {
     const epoch = this.epochOf(accountId);
     const running = this.probing.get(accountId);
     if (running && running.epoch === epoch && !options?.forcePlan) return running.task;
@@ -420,6 +454,9 @@ export class AccountService {
         else result = { kind: "error", detail: "agy was not found on this host" };
         if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return null;
         const email = result.kind !== "signed-out" ? await readAccountEmail(accountId) : null;
+        if (options?.expectedEmail && email && email !== options.expectedEmail) {
+          throw new Error("Antigravity reported a different sign-in email for this profile.");
+        }
         const knownEmail = system ? this.store.snapshot().systemEmail : (account?.email ?? null);
         let { plan, planCheckedAt } = previous;
         if (result.kind === "signed-out") {
@@ -828,6 +865,58 @@ export class AccountService {
     this.emitStatus({ accountId, status: "signed-out", quota: null, signedInChanged: true });
     this.changed();
     await this.refreshOne(accountId);
+  }
+
+  /** Rechecks a profile before clearing an earlier isolation failure. */
+  async reverifyProfile(accountId: string): Promise<void> {
+    const { email: knownEmail } = this.requireProfileAccount(accountId);
+    const epoch = this.bumpEpoch(accountId);
+    const assertCurrent = () => {
+      const account = this.requireProfileAccount(accountId);
+      if (this.epochOf(accountId) !== epoch) {
+        throw new Error(account.unsafeDetail ?? "This isolation verification was superseded.");
+      }
+      return account;
+    };
+    const hasCredential = await this.protectSystemKeychain([accountId], async () => {
+      const account = assertCurrent();
+      await this.prepareProfile(accountId, account.orchestrator, true);
+      return !isMacKeychainSupported() || await this.hasSignInFile(accountId);
+    });
+
+    if (hasCredential) {
+      const systemEmailBefore = await readAccountEmail(SYSTEM_ACCOUNT_ID) ?? this.store.snapshot().systemEmail;
+      assertCurrent();
+      await this.refreshOne(accountId, { forcePlan: true, verifySignIn: true, expectedEmail: knownEmail ?? undefined });
+      assertCurrent();
+      await this.checkSignInEmail(accountId, systemEmailBefore);
+      assertCurrent();
+      const status = this.runtime.get(accountId);
+      if (status?.status !== "signed-in" && status?.status !== "limited") {
+        throw new Error(`Could not verify the Antigravity sign-in: ${status?.statusDetail ?? "agy did not confirm the sign-in"}`);
+      }
+      if (isMacKeychainSupported() && !(await this.hasSignInFile(accountId))) {
+        const detail = "agy reported a sign-in but the profile keychain contains no Antigravity credential.";
+        await this.markUnsafe([accountId], detail);
+        throw new Error(detail);
+      }
+    }
+
+    await this.store.update((data) => {
+      if (this.epochOf(accountId) !== epoch) return false;
+      const account = data.accounts.find((entry) => entry.id === accountId)!;
+      account.unsafeDetail = null;
+      if (!hasCredential) {
+        account.email = null;
+        account.bannedDetail = null;
+      }
+    });
+    assertCurrent();
+    if (!hasCredential) {
+      this.runtime.set(accountId, { ...UNKNOWN, status: "signed-out", statusDetail: "Not signed in" });
+      this.emitStatus({ accountId, status: "signed-out", quota: null, signedInChanged: true });
+    }
+    this.changed();
   }
 
   async startSignIn(accountId: string): Promise<{ loginId: string; url: string; expiresAt: string }> {

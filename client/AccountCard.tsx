@@ -24,6 +24,7 @@ export type CardAction =
   | "moveDown"
   | "toggleFallback"
   | "clearCooldown"
+  | "verifyIsolation"
   | "orchestratorOverride"
   | "recoverFiles"
   | "manageAgents"
@@ -318,10 +319,17 @@ export function AccountCard({
     menuItems.push({ id: "manageAgents", label: t("action.manageAgents"), icon: "Bot" });
   }
   if (isProfile) {
+    if (!account.usable) {
+      menuItems.push({ id: "verifyIsolation", label: t("action.verifyIsolation"), icon: "ShieldCheck" });
+    }
     menuItems.push({ id: "orchestratorOverride", label: t("action.orchestratorOverride"), icon: "Workflow" });
     menuItems.push({ id: "recoverFiles", label: t("action.recoverFiles"), icon: "FolderInput" });
-    if (signedIn || account.status === "limited" || account.status === "banned") {
-      menuItems.push({ id: "signIn", label: t("action.signInAgain"), icon: "LogIn" });
+    if (signedIn || account.status === "limited" || account.status === "banned" || !account.usable) {
+      menuItems.push({
+        id: "signIn",
+        label: t(account.status === "signed-out" ? "action.signIn" : "action.signInAgain"),
+        icon: "LogIn",
+      });
     }
     if (account.status !== "signed-out") menuItems.push({ id: "signOut", label: t("action.signOut"), icon: "LogOut" });
     menuItems.push({ id: "remove", label: t("action.remove"), icon: "Trash2", danger: true });
@@ -415,7 +423,26 @@ export function AccountCard({
         ) : null}
 
         {!account.usable ? (
-          <Callout colors={colors} tone="warning" icon="ShieldAlert" title={t("callout.unusableTitle")}>
+          <Callout
+            colors={colors}
+            tone="warning"
+            icon="ShieldAlert"
+            title={t("callout.unusableTitle")}
+            action={
+              isProfile ? (
+                <Button
+                  colors={colors}
+                  size="sm"
+                  variant="secondary"
+                  icon="ShieldCheck"
+                  label={t("action.verifyIsolation")}
+                  loading={busy === "verifyIsolation"}
+                  disabled={busy !== null}
+                  onPress={() => onAction("verifyIsolation")}
+                />
+              ) : undefined
+            }
+          >
             {account.statusDetail ? <Muted colors={colors}>{account.statusDetail}</Muted> : null}
           </Callout>
         ) : account.status === "signed-out" ? (
